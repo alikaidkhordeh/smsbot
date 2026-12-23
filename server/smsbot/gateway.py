@@ -38,6 +38,22 @@ def friendly_error(err):
     return e
 
 
+# اپ گوشی اسم دستگاه رو به‌صورت «سازنده/کد داخلی» می‌فرسته (مثلاً samsung/dm3qxxx)
+SAMSUNG_MODELS = {"r0q": "Galaxy S22", "g0q": "Galaxy S22+", "b0q": "Galaxy S22 Ultra", "dm1q": "Galaxy S23",
+                  "dm2q": "Galaxy S23+", "dm3q": "Galaxy S23 Ultra", "e1q": "Galaxy S24", "e2q": "Galaxy S24+",
+                  "e3q": "Galaxy S24 Ultra"}
+
+
+def friendly_device(name):
+    """کد داخلی → اسمی که آدم می‌شناسه؛ اگه مدل رو نشناختیم همون اسم خام."""
+    maker, _, code = (name or "").partition("/")
+    if maker.lower() == "samsung":
+        for key, model in SAMSUNG_MODELS.items():
+            if code.lower().startswith(key):
+                return model
+    return name or ""
+
+
 class Gateway:
     def __init__(self, cfg):
         url = CLOUD_URL if cfg.get("mode", "cloud") == "cloud" else (cfg.get("url") or "").strip()
@@ -101,16 +117,26 @@ class Gateway:
         raw = r.get("state") or rec.get("state") or ""
         return STATE_MAP.get(raw, "sending"), friendly_error(rec.get("error")), raw
 
+    def wake(self):
+        """گوشی رو صدا می‌زنه، بدون فرستادن پیامک و بدون تغییر دادن چیزی.
+
+        پاک کردن یه وب‌هوک که وجود نداره هیچ چیزی رو عوض نمی‌کنه، ولی سرور اپ به گوشی اعلان «وب‌هوک‌ها عوض شد»
+        می‌فرسته؛ گوشی بیدار می‌شه و به سرور سر می‌زنه (پس «آخرین ارتباط» تازه می‌شه).
+        """
+        self._call("DELETE", "/webhooks/smsbot-wake")
+
     def devices(self):
         out = []
         for d in self._call("GET", "/devices") or []:
             seen = d.get("lastSeen") or ""
-            ago = None
+            ago = seen_at = None
             try:
                 # پایتون قدیمی (۳.۸ تا ۳.۱۰) کسر ثانیهٔ بیش از ۶ رقم و Z رو نمی‌فهمه
-                iso = re.sub(r"(\.\d{6})\d+", r"\1", seen.replace("Z", "+00:00"))
-                ago = max(0, int((util.tehran_now() - datetime.fromisoformat(iso)).total_seconds() // 60))
+                iso = re.sub(r"(\.\d+)", lambda m: (m.group(1) + "000000")[:7], seen.replace("Z", "+00:00"))
+                when = datetime.fromisoformat(iso)
+                ago = max(0, int((util.tehran_now() - when).total_seconds() // 60))
+                seen_at = when.timestamp()
             except (ValueError, TypeError):
                 pass
-            out.append({"id": d.get("id"), "name": d.get("name") or "", "lastSeenAgo": ago})
+            out.append({"id": d.get("id"), "name": friendly_device(d.get("name")), "lastSeenAgo": ago, "seenAt": seen_at})
         return out

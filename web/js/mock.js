@@ -4,7 +4,7 @@
 const MOCK = {
   status: {
     panel: { ok: true, type: '3X-UI', version: 'v3.5.0', checkedAgo: 2, error: '' },
-    phone: { ok: true, configured: true, device: 'Galaxy A54', lastSeenAgo: 1, error: '' },
+    phone: { ok: true, configured: true, device: 'گوشی نمونه (ساختگی)', lastSeenAgo: 1, error: '' },
     smsToday: 7, dailyLimit: 50, queued: 1, queueReason: 'بیرون از ساعت مجاز؛ ساعت ۰۹:۰۰ فرستاده می‌شه',
   },
 
@@ -103,6 +103,13 @@ const api = {
   async status() { await wait(); return clone(MOCK.status); },
   async inbounds() { await wait(); return clone(MOCK.inbounds); },
   async clients() { await wait(); return clone(MOCK.clients); },
+  async summary() {
+    await wait();
+    const rows = MOCK.clients.map(c => ({ c, st: clientState(c, MOCK.rules) }));
+    const near = rows.filter(r => r.st.near);
+    return { total: rows.length, active: rows.filter(r => !r.st.ended).length, noPhone: rows.filter(r => !r.c.phone).length,
+      near: near.length, urgent: clone(near.slice(0, 5).map(r => r.c)) };
+  },
   async addClient(c) {
     await wait(500);
     const account = c.account.trim().split(/\s+/).join('-');
@@ -160,6 +167,8 @@ const api = {
   async connectPanel() { await wait(1300); return { ok: true, version: 'v3.5.0', clients: MOCK.clients.length, auth: 'token' }; },
   async panelCerts() { await wait(); return { cert: '/root/cert/sv1.example.com/fullchain.pem', key: '/root/cert/sv1.example.com/privkey.pem', domain: 'sv1.example.com' }; },
   async testPhone() { await wait(1300); return { id: 1 }; },
+  async wakePhone() { await wait(900); return { ...clone(MOCK.status.phone), answered: true }; },
+  async phoneState() { return this.wakePhone(); },
   async messageState() { await wait(800); return { status: 'delivered', raw: 'Delivered', error: '' }; },
   async backup() { await wait(); return { app: 'smsbot', contacts: MOCK.clients.filter(c => c.phone).map(c => ({ email: c.email, name: c.name, phone: c.phone })) }; },
   async restore(data) { await wait(); return { contacts: (data.contacts || []).length }; },

@@ -1,16 +1,29 @@
 // اتصال صفحه‌ها به سرور برنامه. (برای پیش‌نمایش بدون سرور، mock.js همین توابع رو با اطلاعات نمونه داره.)
 
-async function req(method, path, body) {
+// نوار «در حال کار» بالای صفحه: هر درخواستی که بیشتر از یه لحظه طول بکشه، معلوم باشه برنامه مشغوله
+const Net = {
+  active: 0, timer: 0,
+  start() { if (++this.active === 1) this.timer = setTimeout(() => document.body.classList.add('loading'), 150); },
+  end() { if (--this.active === 0) { clearTimeout(this.timer); document.body.classList.remove('loading'); } },
+};
+
+async function req(method, path, body, { quiet = false } = {}) {
   const headers = { 'X-Requested-With': 'XMLHttpRequest' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  let r;
+  // بدون مهلت، یه درخواست گیرکرده صفحه رو برای همیشه منتظر نگه می‌داشت
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(), method === 'GET' ? 60_000 : 150_000);
+  if (!quiet) Net.start();
+  let r, j = {};
   try {
-    r = await fetch(path, { method, headers, credentials: 'same-origin', body: body === undefined ? undefined : JSON.stringify(body) });
+    r = await fetch(path, { method, headers, credentials: 'same-origin', signal: abort.signal, body: body === undefined ? undefined : JSON.stringify(body) });
+    try { j = await r.json(); } catch (e) { if (abort.signal.aborted) throw e; }
   } catch {
-    throw new Error('به سرور برنامه وصل نشد؛ اینترنت رو چک کن.');
+    throw new Error(abort.signal.aborted ? 'سرور خیلی دیر جواب داد؛ دوباره امتحان کن.' : 'به سرور برنامه وصل نشد؛ اینترنت رو چک کن.');
+  } finally {
+    clearTimeout(timeout);
+    if (!quiet) Net.end();
   }
-  let j = {};
-  try { j = await r.json(); } catch {}
   if (r.status === 401 && path !== '/api/login') {
     App.onUnauthorized();
     throw Object.assign(new Error(j.error || 'اول وارد شو'), { toasted: true });
@@ -18,8 +31,18 @@ async function req(method, path, body) {
   if (!r.ok || j.ok === false) throw new Error(j.error || `خطای ارتباط با سرور (کد ${r.status})`);
   return j.data;
 }
-const get = path => req('GET', path);
-const post = (path, body = {}) => req('POST', path, body);
+
+// چند بار زدن پشت سر هم، چند درخواست تکراری نسازه؛ بعد از هر تغییر، جواب‌های در راه دیگه استفاده نمی‌شن
+const pending = new Map();
+function get(path, opts) {
+  let p = pending.get(path);
+  if (!p) {
+    p = req('GET', path, undefined, opts).finally(() => { if (pending.get(path) === p) pending.delete(path); });
+    pending.set(path, p);
+  }
+  return p;
+}
+const post = (path, body = {}) => { pending.clear(); return req('POST', path, body).finally(() => pending.clear()); };
 
 async function failFrom(r) {
   if (r.status === 401) {
@@ -57,9 +80,10 @@ const api = {
   logout: () => post('/api/logout'),
   changePassword: (oldPass, newPass) => post('/api/password', { old: oldPass, new: newPass }),
 
-  status: () => get('/api/status'),
+  status: () => get('/api/status', { quiet: true }),
+  summary: () => get('/api/summary'),
   inbounds: () => get('/api/inbounds'),
-  clients: () => get('/api/clients'),
+  clients: fresh => get('/api/clients' + (fresh ? '?fresh=1' : '')),
   addClient: c => post('/api/clients/add', c),
   saveClient: (email, patch) => post('/api/clients/update', { email, ...patch }),
   renewClient: (email, r) => post('/api/clients/renew', { email, ...r }),
@@ -76,7 +100,7 @@ const api = {
   saveTemplate: t => post('/api/templates/save', t),
   deleteTemplate: id => post('/api/templates/delete', { id }),
 
-  history: () => get('/api/history'),
+  history: limit => get('/api/history' + (limit ? '?limit=' + limit : '')),
   retry: id => post('/api/history/retry', { id }),
   broadcasts: () => get('/api/broadcasts'),
   sendBroadcast: b => post('/api/broadcasts/send', b),
@@ -89,7 +113,9 @@ const api = {
   connectPanel: p => post('/api/panel/connect', p),
   panelCerts: () => get('/api/panel/certs'),
   testPhone: (phone, line) => post('/api/test/phone', { phone, line }),
-  messageState: id => get('/api/messages/state?id=' + id),
+  wakePhone: () => post('/api/phone/check'),
+  phoneState: () => get('/api/phone/check', { quiet: true }),
+  messageState: id => get('/api/messages/state?id=' + id, { quiet: true }),
   backup: () => get('/api/backup'),
   restore: data => post('/api/restore', data),
   downloadBackup: () => download('/api/backup/full', 'smsbot-backup.db'),

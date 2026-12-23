@@ -52,7 +52,7 @@ App.pages.alerts = async view => {
       </div>`;
     }).join('')}
 
-    <div class="hstack wrap"><button class="btn btn-primary" id="saveRules">${icon('check')}ذخیرهٔ تغییرات</button>
+    <div class="hstack wrap save-bar" id="saveBar"><button class="btn btn-primary" id="saveRules">${icon('check')}ذخیرهٔ تغییرات</button>
       <span class="muted small">پیامک‌ها فقط در ساعت مجاز ارسال (از تنظیمات) فرستاده می‌شن.</span></div>
   </div>`;
 
@@ -64,8 +64,14 @@ App.pages.alerts = async view => {
     });
   });
 
-  $('#saveRules').onclick = async e => {
-    const form = $('#rulesForm');
+  // دکمهٔ ذخیره تا چیزی عوض نشده پایین صفحه نمی‌چسبه؛ بعدش همیشه دم دسته
+  const bar = $('#saveBar', view);
+  const changed = () => bar.classList.add('dirty');
+  $('#rulesForm', view).addEventListener('change', changed);
+  $('#rulesForm', view).addEventListener('input', changed);
+
+  $('#saveRules', view).onclick = async e => {
+    const form = $('#rulesForm', view);
     const next = { enabled: $('[name="enabled"]', form).checked, intervalMin: Number($('[name="interval"]', form).value) };
     $$('.rule-card', form).forEach(card => {
       const key = card.dataset.rule;
@@ -74,6 +80,7 @@ App.pages.alerts = async view => {
       if (key === 'expiry') next[key].days = Number(toEn($('[name="days"]', card).value)) || 2;
     });
     await busy(e.currentTarget, () => api.saveRules(next));
+    bar.classList.remove('dirty');
     toast('تنظیمات هشدار ذخیره شد');
   };
 };
@@ -89,7 +96,10 @@ App.pages.broadcast = async view => {
     { v: 'pick', label: 'انتخاب دستی', hint: 'خودت از لیست انتخاب کن', list: [] },
   ];
   let picked = new Set();
-  const count = () => (groups.find(g => g.v === $('#grp').dataset.value).v === 'pick' ? picked.size : groups.find(g => g.v === $('#grp').dataset.value).list.length);
+  const count = () => {
+    const g = groups.find(x => x.v === $('#grp', view).dataset.value);
+    return g.v === 'pick' ? picked.size : g.list.length;
+  };
 
   view.innerHTML = `<div class="stack">
     <div class="card">
@@ -136,24 +146,24 @@ App.pages.broadcast = async view => {
 
   const summary = () => {
     const n = count();
-    const parts = Math.max(1, smsInfo(fillVars($('#bText').value, SAMPLE)).parts);
+    const parts = Math.max(1, smsInfo(fillVars($('#bText', view).value, SAMPLE)).parts);
     const minutes = Math.ceil((n * settings.sending.gapSec) / 60);
     const over = n * parts > settings.sending.dailyLimit;
-    $('#bSummary').innerHTML = `${icon('clock')}<p>${fa(n)} نفر × ${fa(parts)} پیامک = <b>${fa(n * parts)} پیامک</b> · حدود ${fa(minutes)} دقیقه طول می‌کشه (هر ${fa(settings.sending.gapSec)} ثانیه یکی)${over ? ` · <span style="color:var(--warn)">بیشتر از سقف روزانه (${fa(settings.sending.dailyLimit)})؛ بقیه فردا فرستاده می‌شه</span>` : ''}</p>`;
+    $('#bSummary', view).innerHTML = `${icon('clock')}<p>${fa(n)} نفر × ${fa(parts)} پیامک = <b>${fa(n * parts)} پیامک</b> · حدود ${fa(minutes)} دقیقه طول می‌کشه (هر ${fa(settings.sending.gapSec)} ثانیه یکی)${over ? ` · <span style="color:var(--warn)">بیشتر از سقف روزانه (${fa(settings.sending.dailyLimit)})؛ بقیه فردا فرستاده می‌شه</span>` : ''}</p>`;
   };
   summary();
 
-  $('#grp').addEventListener('change', () => {
-    if ($('#grp').dataset.value === 'pick') openPicker(rows, picked, set => { picked = set; $('#pickNum').textContent = fa(set.size); summary(); });
+  $('#grp', view).addEventListener('change', () => {
+    if ($('#grp', view).dataset.value === 'pick') openPicker(rows, picked, set => { picked = set; $('#pickNum', view).textContent = fa(set.size); summary(); });
     summary();
   });
-  $('#bText').addEventListener('input', summary);
-  $('#bTpl').onchange = e => {
+  $('#bText', view).addEventListener('input', summary);
+  $('#bTpl', view).onchange = e => {
     const t = templates.find(x => x.id === Number(e.target.value));
-    $('#bText').value = t ? t.text : '';
-    $('#bText').dispatchEvent(new Event('input', { bubbles: true }));
+    $('#bText', view).value = t ? t.text : '';
+    $('#bText', view).dispatchEvent(new Event('input', { bubbles: true }));
   };
-  $('.seg[data-name="bWhen"]').addEventListener('change', e => { $('#bAt').hidden = e.currentTarget.dataset.value !== 'later'; });
+  $('.seg[data-name="bWhen"]', view).addEventListener('change', e => { $('#bAt', view).hidden = e.currentTarget.dataset.value !== 'later'; });
   $$('[data-cancel]', view).forEach(b => b.onclick = async () => {
     if (!await confirmBox({ title: 'لغو پیام همگانی', text: 'پیامک‌هایی که هنوز نرفتن، فرستاده نمی‌شن. مطمئنی؟', ok: 'لغو کن', danger: true })) return;
     await busy(null, () => api.cancelBroadcast(Number(b.dataset.cancel)));
@@ -161,14 +171,15 @@ App.pages.broadcast = async view => {
     App.go();
   });
 
-  $('#bSend').onclick = async e => {
-    const text = $('#bText').value.trim();
+  $('#bSend', view).onclick = async e => {
+    const btn = e.currentTarget;
+    const text = $('#bText', view).value.trim();
     const n = count();
     if (!text) return toast('اول متن پیام رو بنویس', 'alert');
     if (!n) return toast('هیچ گیرنده‌ای انتخاب نشده', 'alert');
     const later = segVal(view, 'bWhen') === 'later';
-    const when = later ? `${$('#bDay').value} ${fa($('#bTime').value)}` : '';
-    const sendAt = later ? tehranTimestamp($('#bDay').selectedIndex, $('#bTime').value) : 0;
+    const when = later ? `${$('#bDay', view).value} ${fa($('#bTime', view).value)}` : '';
+    const sendAt = later ? tehranTimestamp($('#bDay', view).selectedIndex, $('#bTime', view).value) : 0;
     if (later && sendAt < Date.now()) return toast('این ساعت گذشته؛ یه زمان بعد از الان انتخاب کن', 'alert');
     const ok = await confirmBox({
       title: 'ارسال پیام همگانی',
@@ -176,12 +187,12 @@ App.pages.broadcast = async view => {
       ok: 'بله، بفرست',
     });
     if (!ok) return;
-    const group = $('#grp').dataset.value;
+    const group = $('#grp', view).dataset.value;
     const emails = group === 'pick'
       ? rows.filter(r => picked.has(r.c.id)).map(r => r.c.email)
       : groups.find(g => g.v === group).list.map(r => r.c.email);
-    const title = templates.find(t => t.id === Number($('#bTpl').value))?.title || text.slice(0, 24) + '…';
-    const r = await busy(e.currentTarget, () => api.sendBroadcast({ title, text, emails, line: Number(segVal(view, 'bLine')), sendAt }));
+    const title = templates.find(t => t.id === Number($('#bTpl', view).value))?.title || text.slice(0, 24) + '…';
+    const r = await busy(btn, () => api.sendBroadcast({ title, text, emails, line: Number(segVal(view, 'bLine')), sendAt }));
     toast(later ? `${fa(r.count)} پیامک زمان‌بندی شد` : `${fa(r.count)} پیامک رفت تو صف ارسال`);
     App.go();
   };
@@ -234,7 +245,7 @@ App.pages.templates = async view => {
     }).join('')}</div>
   </div>`;
 
-  $('#newTpl').onclick = () => openTemplateEdit({ title: '', text: '' });
+  $('#newTpl', view).onclick = () => openTemplateEdit({ title: '', text: '' });
   view.firstElementChild.addEventListener('click', async e => {
     const ed = e.target.closest('[data-edit-tpl]');
     const del = e.target.closest('[data-del-tpl]');
@@ -243,7 +254,7 @@ App.pages.templates = async view => {
       const id = Number(del.dataset.delTpl);
       if (usedBy(id).length) return toast('این متن تو هشدارها استفاده شده؛ اول اونجا عوضش کن', 'alert');
       if (await confirmBox({ title: 'حذف متن', text: 'این متن حذف بشه؟', ok: 'حذف', danger: true })) {
-        await api.deleteTemplate(id);
+        await busy(null, () => api.deleteTemplate(id));
         toast('حذف شد');
         App.go();
       }
@@ -261,10 +272,10 @@ function openTemplateEdit(t) {
     </div>
     <div class="modal-foot"><button class="btn btn-primary" id="tSave">${icon('check')}ذخیره</button><button class="btn" data-action="close">انصراف</button></div>`);
   $('#tText', m).addEventListener('input', e => { $('#tBubble', m).textContent = fillVars(e.target.value, SAMPLE) || '…'; });
-  $('#tSave', m).onclick = async () => {
+  $('#tSave', m).onclick = async e => {
     const title = $('#tTitle', m).value.trim(), text = $('#tText', m).value.trim();
     if (!title || !text) return toast('اسم و متن رو کامل کن', 'alert');
-    await api.saveTemplate({ ...t, title, text });
+    await busy(e.currentTarget, () => api.saveTemplate({ ...t, title, text }));
     closeModal();
     toast('ذخیره شد');
     App.go();

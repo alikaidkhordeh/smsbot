@@ -178,10 +178,12 @@ class DB:
         row = self.one("SELECT last_seen FROM sessions WHERE token = ?", (token,))
         if not row:
             return False
-        if util.now_ms() - row["last_seen"] > max_idle_ms:
+        idle = util.now_ms() - row["last_seen"]
+        if idle > max_idle_ms:
             self.run("DELETE FROM sessions WHERE token = ?", (token,))
             return False
-        self.run("UPDATE sessions SET last_seen = ? WHERE token = ?", (util.now_ms(), token))
+        if idle > 60_000:  # نه با هر درخواست؛ نوشتن روی دیسک سرور ضعیف کنده
+            self.run("UPDATE sessions SET last_seen = ? WHERE token = ?", (util.now_ms(), token))
         return True
 
     def drop_session(self, token=None):

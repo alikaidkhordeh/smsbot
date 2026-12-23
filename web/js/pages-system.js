@@ -1,6 +1,9 @@
 // صفحه‌های تاریخچه و تنظیمات
 
-App.pages.history = async view => {
+const HistoryView = { status: 'all', type: '', limit: 50 };
+
+App.pages.history = async (view, { refresh } = {}) => {
+  if (!refresh) Object.assign(HistoryView, { status: 'all', type: '', limit: 50 });
   const items = await api.history();
   const STATUS = [
     { v: 'all', label: 'همه' }, { v: 'sent', label: 'رفته' }, { v: 'queued', label: 'در صف' },
@@ -11,17 +14,20 @@ App.pages.history = async view => {
 
   view.innerHTML = `<div class="stack">
     <div class="hstack wrap">
-      <div class="chips" id="hStatus" data-value="all" style="flex:1">${STATUS.map(s =>
-        `<button class="chip ${s.v === 'all' ? 'on' : ''}" data-v="${s.v}">${s.label} <span class="n">${fa(s.v === 'all' ? items.length : items.filter(i => i.status === s.v).length)}</span></button>`).join('')}</div>
-      <select class="select" id="hType" style="width:auto"><option value="">همهٔ انواع</option>${Object.entries(TYPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select>
+      <div class="chips wrap" id="hStatus" data-value="${HistoryView.status}" style="flex:1 1 320px">${STATUS.map(s =>
+        `<button class="chip ${s.v === HistoryView.status ? 'on' : ''}" data-v="${s.v}">${s.label} <span class="n">${fa(s.v === 'all' ? items.length : items.filter(i => i.status === s.v).length)}</span></button>`).join('')}</div>
+      <select class="select" id="hType" style="width:auto"><option value="">همهٔ انواع</option>${Object.entries(TYPES).map(([k, v]) => `<option value="${k}" ${k === HistoryView.type ? 'selected' : ''}>${v}</option>`).join('')}</select>
     </div>
-    <div class="card"><div id="hList"></div></div>
+    <div class="card"><div id="hList"></div><div class="mt" id="hMore" hidden><button class="btn btn-block" type="button">نمایش بیشتر</button></div></div>
   </div>`;
 
   const draw = () => {
-    const st = $('#hStatus').dataset.value, type = $('#hType').value;
-    const shown = items.filter(i => (st === 'all' || i.status === st) && (!type || i.type === type));
-    $('#hList').innerHTML = shown.length ? shown.map(h => `
+    const st = $('#hStatus', view).dataset.value, type = $('#hType', view).value;
+    Object.assign(HistoryView, { status: st, type });
+    const all = items.filter(i => (st === 'all' || i.status === st) && (!type || i.type === type));
+    const shown = all.slice(0, HistoryView.limit);
+    $('#hMore', view).hidden = all.length <= shown.length;
+    $('#hList', view).innerHTML = shown.length ? shown.map(h => `
       <div class="history-item">
         <span class="h-ico ${H_ICON[h.status][0]}">${icon(H_ICON[h.status][1])}</span>
         <div class="h-top"><b>${esc(h.account || '—')}</b>${h.phone ? `<span class="small muted">${phoneHtml(h.phone)}</span>` : ''}
@@ -33,9 +39,11 @@ App.pages.history = async view => {
       </div>`).join('') : '<div class="empty">پیامکی با این فیلتر نیست.</div>';
   };
   draw();
-  $('#hStatus').addEventListener('change', draw);
-  $('#hType').addEventListener('change', draw);
-  $('#hList').addEventListener('click', async e => {
+  const filter = () => { HistoryView.limit = 50; draw(); };
+  $('#hStatus', view).addEventListener('change', filter);
+  $('#hType', view).addEventListener('change', filter);
+  $('#hMore button', view).onclick = () => { HistoryView.limit += 100; draw(); };
+  $('#hList', view).addEventListener('click', async e => {
     const btn = e.target.closest('[data-retry]');
     if (!btn) return;
     await busy(btn, () => api.retry(Number(btn.dataset.retry)));
@@ -45,9 +53,18 @@ App.pages.history = async view => {
 };
 
 // ───── تنظیمات ─────
-App.pages.settings = async view => {
+// هر بخش یه ردیف تاشوئه تا صفحه کوتاه بمونه؛ کدوم‌ها بازن، بعد از ذخیره هم یادش می‌مونه
+const SettingsView = { open: new Set() };
+const accOpen = id => `<details class="card acc" data-sec="${id}" ${SettingsView.open.has(id) ? 'open' : ''}>`;
+const accHead = (ico, title, sub = '', pill = '') => `<summary class="card-head"><span class="ico">${icon(ico)}</span>
+  <span class="acc-title"><h2>${title}</h2>${sub ? `<p>${sub}</p>` : ''}</span>${pill}${icon('chev', 'acc-chev')}</summary>`;
+const setupPill = ok => (ok ? '<span class="pill ok">تنظیم شده</span>' : '<span class="pill warn">تنظیم نشده</span>');
+
+App.pages.settings = async (view, { refresh } = {}) => {
   const s = await api.settings();
   const p = s.panel, ph = s.phone, snd = s.sending, app = s.app;
+  const panelReady = !!(p.url && (p.has_token || p.has_password)), phoneReady = !!(ph.username && ph.has_password);
+  if (!refresh) SettingsView.open = new Set(!panelReady ? ['panel'] : !phoneReady ? ['phone'] : []);
   const bk = s.backup || { telegram: false, chatId: '', time: '03:00' };
   const rp = s.reports || { hourly: true, daily: true, dailyTime: '22:00', health: true };
   const savedPh = (has, text = '•••••••• (ذخیره شده)') => (has ? text : '');
@@ -55,8 +72,8 @@ App.pages.settings = async view => {
   const authTab = p.has_token ? 'token' : 'login';
 
   view.innerHTML = `<div class="stack" id="setForm">
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('server')}</span><div><h2>اتصال به پنل</h2><p>برنامه از اینجا کانفیگ‌ها رو می‌خونه و می‌سازه</p></div></div>
+    ${accOpen('panel')}
+      ${accHead('server', 'اتصال به پنل', 'برنامه از اینجا کانفیگ‌ها رو می‌خونه و می‌سازه', setupPill(panelReady))}
       <div class="stack">
         <div class="form-row two">
           <div class="field"><label for="pType">نوع پنل</label>
@@ -84,14 +101,15 @@ App.pages.settings = async view => {
         </div>
         <div class="hstack wrap"><button class="btn" id="pTest">${icon('refresh')}تست اتصال</button><div id="pResult"></div></div>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('mobile')}</span><div><h2>اتصال گوشی</h2><p>پیامک‌ها از سیم‌کارت خود گوشیت فرستاده می‌شن</p></div></div>
+    ${accOpen('phone')}
+      ${accHead('mobile', 'اتصال گوشی', 'پیامک‌ها از سیم‌کارت خود گوشیت فرستاده می‌شن', setupPill(phoneReady))}
       <div class="stack">
         <div class="sms-preview small" style="border-style:solid">
-          <b>راه‌اندازی یک‌باره:</b> اپ <b>SMS Gateway for Android</b> رو از سایت sms-gate.app روی گوشی نصب کن ← اجازهٔ پیامک بده ← تو صفحهٔ اول «Cloud Server» رو روشن کن ← نام کاربری و رمزی که نشون می‌ده رو اینجا وارد کن. بهینه‌سازی باتری اپ رو هم خاموش کن.
+          <b>راه‌اندازی یک‌باره:</b> اپ <b>SMS Gateway for Android</b> رو از سایت sms-gate.app روی گوشی نصب کن ← اجازهٔ پیامک بده ← تو صفحهٔ اول «Cloud Server» رو روشن کن ← نام کاربری و رمزی که نشون می‌ده رو اینجا وارد کن. بهینه‌سازی باتری اپ رو خاموش کن (سامسونگ: باتری ← «نامحدود» و «برنامه‌هایی که هرگز نمی‌خوابند») و تو اپ <span class="ltr">Settings ← Ping</span> رو <b>۳۰۰</b> بذار.
         </div>
+        ${phoneReady ? `<div class="hstack wrap"><button class="btn" id="phCheck">${icon('refresh')}بررسی دوبارهٔ گوشی</button><div class="small muted" id="phState"></div></div>` : ''}
         <div class="field"><span class="label">روش اتصال</span>${ui.seg('phMode', [{ v: 'cloud', label: 'سرور ابری اپ' }, { v: 'private', label: 'سرور شخصی' }], ph.mode)}</div>
         <div class="field" id="phUrlBox" ${ph.mode === 'private' ? '' : 'hidden'}><label for="phUrl">آدرس سرور شخصی</label>
           <input class="input ltr" id="phUrl" value="${esc(ph.mode === 'private' ? ph.url : '')}" placeholder="https://sms.example.com/api/3rdparty/v1" spellcheck="false"></div>
@@ -109,10 +127,10 @@ App.pages.settings = async view => {
           <div class="hstack wrap"><input class="input ltr" id="phTest" inputmode="tel" placeholder="09xxxxxxxxx" style="max-width:220px">
             <button class="btn" id="phTestBtn">${icon('send')}ارسال آزمایشی</button><div id="phResult"></div></div></div>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('clock')}</span><div><h2>قوانین ارسال</h2><p>برای پیامک‌های خودکار و همگانی (به وقت تهران)</p></div></div>
+    ${accOpen('sending')}
+      ${accHead('clock', 'قوانین ارسال', 'برای پیامک‌های خودکار و همگانی (به وقت تهران)', `<span class="pill">${fa(snd.from)} تا ${fa(snd.to)}</span>`)}
       <div class="stack">
         <div class="field"><span class="label">ساعت مجاز ارسال</span>
           <div class="inline-num">از <input class="input" id="sFrom" type="time" value="${esc(snd.from)}" style="width:120px"> تا <input class="input" id="sTo" type="time" value="${esc(snd.to)}" style="width:120px"></div>
@@ -123,10 +141,10 @@ App.pages.settings = async view => {
           <div class="field"><label>سقف روزانه</label><div class="inline-num"><input class="input" id="sLimit" inputmode="numeric" value="${fa(snd.dailyLimit)}"> پیامک در روز</div></div>
         </div>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('globe')}</span><div><h2>آدرس برنامه</h2><p>اگه دامنه یا پورت عوض شد، از همین‌جا</p></div></div>
+    ${accOpen('app')}
+      ${accHead('globe', 'آدرس برنامه', 'اگه دامنه یا پورت عوض شد، از همین‌جا')}
       <div class="stack">
         <div class="form-row two">
           <div class="field"><label for="aAddr">دامنهٔ برنامه <span class="muted">(اختیاری)</span></label><input class="input ltr" id="aAddr" value="${esc(app.address)}" spellcheck="false" placeholder="sms.example.com"></div>
@@ -145,21 +163,19 @@ App.pages.settings = async view => {
           بعد آدرس https رو تو Chrome گوشی باز کن ← منوی ⋮ ← «نصب برنامه» (یا گزینهٔ «نصب به‌صورت برنامه» تو منوی همین برنامه).
         </div>
       </div>
-    </div>
+    </details>
 
-    <div><button class="btn btn-primary" id="saveSet">${icon('check')}ذخیرهٔ تنظیمات</button></div>
-
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('lock')}</span><div><h2>رمز ورود برنامه</h2></div></div>
+    ${accOpen('password')}
+      ${accHead('lock', 'رمز ورود برنامه')}
       <div class="form-row two">
         <div class="field"><label for="aOld">رمز فعلی</label><input class="input ltr" id="aOld" type="password" autocomplete="current-password"></div>
         <div class="field"><label for="aNew">رمز جدید</label><input class="input ltr" id="aNew" type="password" autocomplete="new-password"></div>
       </div>
       <div class="mt"><button class="btn" id="aPassBtn">${icon('check')}تغییر رمز</button></div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('download')}</span><div><h2>پشتیبان</h2><p>شماره‌ها و همهٔ تنظیمات فقط روی همین سرورن؛ پشتیبان داشته باش</p></div></div>
+    ${accOpen('backup')}
+      ${accHead('download', 'پشتیبان', 'شماره‌ها و همهٔ تنظیمات فقط روی همین سرورن؛ پشتیبان داشته باش', bk.telegram ? '<span class="pill ok">خودکار روشنه</span>' : '<span class="pill">خودکار خاموشه</span>')}
       <div class="stack">
         <div class="hstack wrap">
           <button class="btn" id="bkDown">${icon('download')}دانلود پشتیبان کامل</button>
@@ -200,80 +216,108 @@ App.pages.settings = async view => {
           <div id="tgResult"></div>
         </div>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('refresh')}</span><div><h2>آپدیت</h2></div></div>
+    ${accOpen('update')}
+      ${accHead('refresh', 'آپدیت', '', `<span class="pill">نسخهٔ <span class="ltr">${esc(s.version)}</span></span>`)}
       <div class="hstack wrap">
         <span class="small muted">نسخهٔ برنامه: <span class="ltr">${esc(s.version)}</span></span>
         <span class="spacer"></span>
         <button class="btn btn-sm" id="updBtn">${icon('download', 'i-sm')}بررسی و نصب آپدیت</button>
       </div>
-    </div>
+    </details>
 
-    <div class="card">
-      <div class="card-head"><span class="ico">${icon('history')}</span><div><h2>گزارش برنامه</h2><p>اگه چیزی کار نکرد، اینجا علتش نوشته شده؛ می‌تونی کپی کنی و بفرستی</p></div></div>
+    ${accOpen('log')}
+      ${accHead('history', 'گزارش برنامه', 'اگه چیزی کار نکرد، اینجا علتش نوشته شده؛ می‌تونی کپی کنی و بفرستی')}
       <div class="hstack wrap"><button class="btn btn-sm" id="logBtn">${icon('refresh', 'i-sm')}نمایش گزارش</button>
         <button class="btn btn-sm" id="logCopy" hidden>${icon('copy', 'i-sm')}کپی گزارش</button></div>
       <pre class="log-box" id="logBox" hidden></pre>
-    </div>
+    </details>
+
+    <div class="save-bar" id="setBar" hidden><button class="btn btn-primary btn-block" id="saveSet">${icon('check')}ذخیرهٔ تنظیمات</button></div>
   </div>`;
 
-  $('#logBtn').onclick = async e => {
+  const el = id => $('#' + id, view); // صفحه هنوز تو سند نیست، پس همه‌جا داخل خودش می‌گردیم
+  // دکمهٔ ذخیره (پنل، گوشی، ارسال، آدرس) وقتی یکی از این بخش‌ها بازه یا چیزی عوض شده، پایین صفحه دم دسته
+  const MAIN = ['panel', 'phone', 'sending', 'app'];
+  let dirty = false;
+  const syncBar = () => { el('setBar').hidden = !(dirty || MAIN.some(id => SettingsView.open.has(id))); };
+  const markDirty = () => { dirty = true; syncBar(); };
+  $$('details.acc', view).forEach(d => {
+    d.addEventListener('toggle', () => {
+      if (d.open) SettingsView.open.add(d.dataset.sec);
+      else SettingsView.open.delete(d.dataset.sec);
+      syncBar();
+    });
+    if (MAIN.includes(d.dataset.sec)) {
+      const onEdit = e => { if (!['pUser', 'pPass', 'p2fa', 'phTest'].includes(e.target.id)) markDirty(); };
+      d.addEventListener('input', onEdit);
+      d.addEventListener('change', onEdit);
+    }
+  });
+  syncBar();
+
+  el('logBtn').onclick = async e => {
     const lines = await busy(e.currentTarget, () => api.logs());
-    const box = $('#logBox');
+    const box = el('logBox');
     box.textContent = lines.length ? lines.slice().reverse().join('\n') : 'هنوز گزارشی نیست.';
     box.hidden = false;
-    $('#logCopy').hidden = !lines.length;
-    $('#logCopy').onclick = () => copyText(box.textContent);
+    el('logCopy').hidden = !lines.length;
+    el('logCopy').onclick = () => copyText(box.textContent);
   };
 
-  const showBox = (el, ok, html) => { el.innerHTML = `<div class="result ${ok ? 'ok' : 'danger'}">${icon(ok ? 'check' : 'alert')}${html}</div>`; };
+  const showBox = (box, ok, html) => { box.innerHTML = `<div class="result ${ok ? 'ok' : 'danger'}">${icon(ok ? 'check' : 'alert')}${html}</div>`; };
   const panelForm = () => ({
-    type: $('#pType').value, url: $('#pUrl').value.trim(), linkHost: $('#pHost').value.trim(),
-    auth: segVal(view, 'pAuth') === 'login' ? p.auth : 'token', token: $('#pToken').value.trim(),
+    type: el('pType').value, url: el('pUrl').value.trim(), linkHost: el('pHost').value.trim(),
+    auth: segVal(view, 'pAuth') === 'login' ? p.auth : 'token', token: el('pToken').value.trim(),
   });
 
   // «تست اتصال» با اطلاعات ذخیره‌شده/توکن کار می‌کنه؛ تو حالت «نام کاربری و رمز» خود دکمهٔ «وصل شو» تست هم می‌کنه
-  const syncTestBtn = () => { $('#pTest').hidden = segVal(view, 'pAuth') === 'login' && !p.has_token; };
+  const syncTestBtn = () => { el('pTest').hidden = segVal(view, 'pAuth') === 'login' && !p.has_token; };
   syncTestBtn();
-  $('.seg[data-name="pAuth"]').addEventListener('change', e => {
+  $('.seg[data-name="pAuth"]', view).addEventListener('change', e => {
     const login = e.currentTarget.dataset.value === 'login';
-    $('#pTokenBox').hidden = login;
-    $('#pLoginBox').hidden = !login;
+    el('pTokenBox').hidden = login;
+    el('pLoginBox').hidden = !login;
     syncTestBtn();
   });
-  $('.seg[data-name="phMode"]').addEventListener('change', e => { $('#phUrlBox').hidden = e.currentTarget.dataset.value !== 'private'; });
+  $('.seg[data-name="phMode"]', view).addEventListener('change', e => { el('phUrlBox').hidden = e.currentTarget.dataset.value !== 'private'; });
 
-  $('#pTest').onclick = async e => {
-    $('#pResult').innerHTML = '';
+  el('pTest').onclick = async e => {
+    el('pResult').innerHTML = '';
     try {
       const r = await busy(e.currentTarget, () => api.testPanel(panelForm()));
-      showBox($('#pResult'), true, `وصل شد${r.version ? ` · نسخهٔ <span class="ltr">${esc(r.version)}</span>` : ''} · ${fa(r.clients)} کانفیگ`);
-      if (r.url) $('#pUrl').value = r.url;
-      if (!$('#pHost').value && r.linkHost) $('#pHost').value = r.linkHost;
+      showBox(el('pResult'), true, `وصل شد${r.version ? ` · نسخهٔ <span class="ltr">${esc(r.version)}</span>` : ''} · ${fa(r.clients)} کانفیگ`);
+      if (r.url && r.url !== el('pUrl').value) { el('pUrl').value = r.url; markDirty(); }
+      if (!el('pHost').value && r.linkHost) { el('pHost').value = r.linkHost; markDirty(); }
     } catch (err) {
-      showBox($('#pResult'), false, esc(err.message));
+      showBox(el('pResult'), false, esc(err.message));
     }
   };
-  $('#pConnect').onclick = async e => {
-    $('#pResult').innerHTML = '';
+  el('pConnect').onclick = async e => {
+    el('pResult').innerHTML = '';
     try {
       const r = await busy(e.currentTarget, () => api.connectPanel({
-        url: $('#pUrl').value.trim(), username: $('#pUser').value.trim(), password: $('#pPass').value, twoFactorCode: $('#p2fa').value.trim(),
+        url: el('pUrl').value.trim(), username: el('pUser').value.trim(), password: el('pPass').value, twoFactorCode: el('p2fa').value.trim(),
       }));
       toast(`به پنل وصل شد · ${fa(r.clients)} کانفیگ · ${r.auth === 'token' ? 'توکن مخصوص برنامه ساخته شد' : 'با نام کاربری و رمز'}`);
       renderTopStatus();
       App.go();  // آدرس تمیزشده و روش اتصال جدید رو نشون بده
     } catch (err) {
-      showBox($('#pResult'), false, esc(err.message));
+      showBox(el('pResult'), false, esc(err.message));
     }
   };
 
-  $('#phTestBtn').onclick = async e => {
-    const n = normalizePhone($('#phTest').value);
+  const check = el('phCheck');
+  if (check) check.onclick = async () => {
+    const out = el('phState');
+    const ph = await runPhoneCheck(check, out);
+    out.textContent = [ph.device, ph.lastSeenAgo != null ? 'آخرین ارتباط ' + agoText(ph.lastSeenAgo) : '', ph.ok ? 'وصله' : ph.error].filter(Boolean).join(' · ');
+  };
+  el('phTestBtn').onclick = async e => {
+    const n = normalizePhone(el('phTest').value);
     if (!n || !phoneOk(n)) return toast(phoneError(n), 'alert');
-    const box = $('#phResult');
+    const box = el('phResult');
     box.innerHTML = '';
     let sent;
     try {
@@ -305,27 +349,29 @@ App.pages.settings = async view => {
       وضعیت این پیامک تو «تاریخچه» خودکار به‌روز می‌شه.</div></div>`;
   };
 
-  $('#aUseCert').onclick = async e => {
+  el('aUseCert').onclick = async e => {
     const r = await busy(e.currentTarget, () => api.panelCerts());
     if (!r.cert) return toast('پنل گواهی SSL نداره', 'alert');
-    $('#aCert').value = r.cert;
-    $('#aKey').value = r.key;
-    if (!$('#aAddr').value && r.domain) $('#aAddr').value = r.domain;
+    el('aCert').value = r.cert;
+    el('aKey').value = r.key;
+    if (!el('aAddr').value && r.domain) el('aAddr').value = r.domain;
+    markDirty();
     toast('مسیر گواهی پنل گذاشته شد؛ ذخیره رو بزن');
   };
 
-  $('#saveSet').onclick = async e => {
+  el('saveSet').onclick = async e => {
     const next = {
       panel: panelForm(),
       phone: {
-        mode: segVal(view, 'phMode'), url: segVal(view, 'phMode') === 'private' ? $('#phUrl').value.trim() : 'https://api.sms-gate.app/3rdparty/v1',
-        username: $('#phUser').value.trim(), password: $('#phPass').value,
-        line1: $('#line1').value.trim(), line2: $('#line2').value.trim(), defaultLine: Number(segVal(view, 'phDefault')),
+        mode: segVal(view, 'phMode'), url: segVal(view, 'phMode') === 'private' ? el('phUrl').value.trim() : 'https://api.sms-gate.app/3rdparty/v1',
+        username: el('phUser').value.trim(), password: el('phPass').value,
+        line1: el('line1').value.trim(), line2: el('line2').value.trim(), defaultLine: Number(segVal(view, 'phDefault')),
       },
-      sending: { from: $('#sFrom').value, to: $('#sTo').value, gapSec: Number(toEn($('#sGap').value)) || 20, dailyLimit: Number(toEn($('#sLimit').value)) || 50 },
-      app: { address: $('#aAddr').value.trim(), port: Number(toEn($('#aPort').value)) || app.port, cert: $('#aCert').value.trim(), key: $('#aKey').value.trim() },
+      sending: { from: el('sFrom').value, to: el('sTo').value, gapSec: Number(toEn(el('sGap').value)) || 20, dailyLimit: Number(toEn(el('sLimit').value)) || 50 },
+      app: { address: el('aAddr').value.trim(), port: Number(toEn(el('aPort').value)) || app.port, cert: el('aCert').value.trim(), key: el('aKey').value.trim() },
     };
     const r = await busy(e.currentTarget, () => api.saveSettings(next));
+    dirty = false;
     App.lines = [next.phone.line1, next.phone.line2];
     renderTopStatus();
     if (!r.restart) return toast('تنظیمات ذخیره شد');
@@ -335,17 +381,17 @@ App.pages.settings = async view => {
     setTimeout(() => { location.href = url; }, 5000);
   };
 
-  $('#aPassBtn').onclick = async e => {
-    if ($('#aNew').value.length < 6) return toast('رمز جدید حداقل ۶ حرف باشه', 'alert');
-    await busy(e.currentTarget, () => api.changePassword($('#aOld').value, $('#aNew').value));
-    $('#aOld').value = $('#aNew').value = '';
+  el('aPassBtn').onclick = async e => {
+    if (el('aNew').value.length < 6) return toast('رمز جدید حداقل ۶ حرف باشه', 'alert');
+    await busy(e.currentTarget, () => api.changePassword(el('aOld').value, el('aNew').value));
+    el('aOld').value = el('aNew').value = '';
     toast('رمز عوض شد');
   };
 
-  $('#bkDown').onclick = e => busy(e.currentTarget, () => api.downloadBackup());
-  $('#xlsDown').onclick = e => busy(e.currentTarget, () => api.exportContacts());
-  $('#bkUp').onclick = () => $('#bkFile').click();
-  $('#bkFile').onchange = async e => {
+  el('bkDown').onclick = e => busy(e.currentTarget, () => api.downloadBackup());
+  el('xlsDown').onclick = e => busy(e.currentTarget, () => api.exportContacts());
+  el('bkUp').onclick = () => el('bkFile').click();
+  el('bkFile').onchange = async e => {
     const file = e.target.files[0];
     e.target.value = '';
     if (!file) return;
@@ -363,41 +409,41 @@ App.pages.settings = async view => {
   };
 
   // پشتیبان خودکار تلگرام
-  const tgBox = (ok, html) => showBox($('#tgResult'), ok, html);
-  const tgForm = () => ({ telegram: $('#tgOn').checked, token: $('#tgToken').value.trim(), chatId: toEn($('#tgChat').value).trim(), time: $('#tgTime').value });
-  const rpForm = () => ({ hourly: $('#rpHourly').checked, daily: $('#rpDaily').checked, dailyTime: $('#rpTime').value, health: $('#rpHealth').checked });
+  const tgBox = (ok, html) => showBox(el('tgResult'), ok, html);
+  const tgForm = () => ({ telegram: el('tgOn').checked, token: el('tgToken').value.trim(), chatId: toEn(el('tgChat').value).trim(), time: el('tgTime').value });
+  const rpForm = () => ({ hourly: el('rpHourly').checked, daily: el('rpDaily').checked, dailyTime: el('rpTime').value, health: el('rpHealth').checked });
   const saveTg = () => api.saveSettings({ backup: tgForm(), reports: rpForm() });
-  $('#tgSave').onclick = async e => {
+  el('tgSave').onclick = async e => {
     await busy(e.currentTarget, saveTg);
     toast('تنظیمات ربات تلگرام ذخیره شد');
   };
-  $('#tgReport').onclick = async e => {
+  el('tgReport').onclick = async e => {
     try {
       await busy(e.currentTarget, async () => { await saveTg(); return api.telegramReport(); });
       tgBox(true, 'خلاصهٔ امروز تو تلگرام فرستاده شد');
     } catch (err) { tgBox(false, esc(err.message)); }
   };
-  $('#tgDetect').onclick = async e => {
+  el('tgDetect').onclick = async e => {
     try {
-      const chats = await busy(e.currentTarget, () => api.telegramDetect($('#tgToken').value.trim()));
-      $('#tgChat').value = chats[chats.length - 1].id;
+      const chats = await busy(e.currentTarget, () => api.telegramDetect(el('tgToken').value.trim()));
+      el('tgChat').value = chats[chats.length - 1].id;
       tgBox(true, `پیدا شد: ${esc(chats[chats.length - 1].name)} (<span class="ltr">${esc(chats[chats.length - 1].id)}</span>)؛ ذخیره رو بزن`);
     } catch (err) { tgBox(false, esc(err.message)); }
   };
-  $('#tgTest').onclick = async e => {
+  el('tgTest').onclick = async e => {
     try {
-      await busy(e.currentTarget, () => api.telegramTest($('#tgToken').value.trim(), toEn($('#tgChat').value).trim()));
+      await busy(e.currentTarget, () => api.telegramTest(el('tgToken').value.trim(), toEn(el('tgChat').value).trim()));
       tgBox(true, 'پیام آزمایشی تو تلگرام فرستاده شد');
     } catch (err) { tgBox(false, esc(err.message)); }
   };
-  $('#tgSend').onclick = async e => {
+  el('tgSend').onclick = async e => {
     try {
       await busy(e.currentTarget, async () => { await saveTg(); return api.telegramSend(); });
       tgBox(true, 'فایل پشتیبان و اکسل شماره‌ها به تلگرام فرستاده شد');
     } catch (err) { tgBox(false, esc(err.message)); }
   };
 
-  $('#updBtn').onclick = async e => {
+  el('updBtn').onclick = async e => {
     const r = await busy(e.currentTarget, () => api.update());
     if (!r.updated) return toast('برنامه به‌روزه');
     toast('آپدیت نصب شد؛ برنامه چند ثانیه دیگه دوباره بالا میاد');

@@ -18,11 +18,20 @@ RULES = ("ended", "volume", "expiry")
 MANUAL = ("single", "test")  # پیامک‌هایی که خود علی همون لحظه می‌فرسته
 RETRY_MAX = 30  # خطای ارسال: حدود یک روز تلاش (فاصله‌ها تا یک ساعت)
 DEVICE_RETRY_MAX = 6  # گوشی پیامک رو گرفت ولی نتونست بفرسته: ۶ بار با فاصلهٔ نیم ساعت
+PHONE_OK_MIN = 60     # «وصله» یعنی تو این چند دقیقه خبری از گوشی اومده
+WAKE_AFTER_MIN = 20   # اپ گوشی خودش هر ۱۵ دقیقه سر می‌زنه؛ بیشتر از این یعنی اندروید خوابوندتش → صداش کن
+WAKE_GAP = 600        # بیدارباش خودکار حداکثر هر ۱۰ دقیقه
+WAKE_WAIT = 150       # این‌قدر فرصت داره جواب بده (سرور اپ «آخرین ارتباط» رو دقیقه‌ای ثبت می‌کنه)
+
+
+def threshold_gb(rules):
+    """آستانهٔ هشدار حجم به گیگ."""
+    return rules["volume"]["amount"] / 1024 if rules["volume"].get("unit") == "MB" else rules["volume"]["amount"]
 
 
 def conditions(c, rules):
     """کدوم قانون‌های هشدار الان برای این کانفیگ برقرارن؛ (شرط‌ها، حجم باقی‌مونده)."""
-    thr = rules["volume"]["amount"] / 1024 if rules["volume"].get("unit") == "MB" else rules["volume"]["amount"]
+    thr = threshold_gb(rules)
     left = c["totalGB"] - c["usedGB"] if c["totalGB"] > 0 else None
     ended = (left is not None and left <= 0) or c["daysLeft"] == 0
     return {
@@ -40,6 +49,7 @@ class Engine:
         self.phone_status = {"ok": None, "checkedAt": 0, "error": "", "device": "", "lastSeenAgo": None}
         self._panel, self._panel_key = None, None
         self.last_check = self.last_send = self.last_poll = self.last_device = self.last_backup_try = 0.0
+        self.last_wake = 0.0  # آخرین بار که گوشی رو صدا زدیم
         self.queue_reason = ""  # چرا صف الان منتظره (برای صفحه و گزارش)
         self.near_count = 0
         self.panel_fails = 0
@@ -50,7 +60,9 @@ class Engine:
         cfg = cfg or self.db.settings()["panel"]
         key = util.dumps(cfg)
         if key != self._panel_key:
-            self._panel, self._panel_key = Panel(cfg), key
+            panel = Panel(cfg)
+            panel.listener = self.mark_panel
+            self._panel, self._panel_key = panel, key
         return self._panel
 
     def gateway(self, cfg=None):
@@ -281,29 +293,61 @@ class Engine:
                 continue
             self.db.update_message(r["id"], status=state, error=err or None)
 
-    def refresh_phone(self, s):
+    def wake_phone(self, gw):
+        try:
+            gw.wake()
+        except GatewayError as e:
+            log.warning("phone wake failed: %s", e)
+            return
+        self.last_wake = time.time()
+        self.last_device = self.last_wake - 45  # حدود ۷۵ ثانیه بعد دوباره نگاه کن
+        log.info("phone wake sent")
+
+    def check_phone(self, wake=False):
+        """دکمهٔ «بررسی دوباره»: همین الان از سرور اپ بپرس؛ با wake اگه خبر تازه‌ای نیست گوشی رو هم صدا کن."""
+        s = self.db.settings()
+        self.refresh_phone(s, urgent=wake)
+        ph, view = self.phone_status, self.phone_view(s)
+        ago, seen = ph["lastSeenAgo"], ph.get("seenAt")
+        # «جواب داد» = همین الان خبر داده، یا بعد از آخرین صدا زدن
+        view["answered"] = ago is not None and (ago < 2 or bool(self.last_wake and seen and seen >= self.last_wake - 30))
+        return view
+
+    def phone_view(self, s):
+        ph = self.phone_status
+        return {"ok": ph["ok"], "configured": self.gateway(s["phone"]).configured, "device": ph["device"],
+                "lastSeenAgo": ph["lastSeenAgo"], "error": ph["error"], "waking": bool(ph.get("waking"))}
+
+    def refresh_phone(self, s, urgent=False):
         gw = self.gateway(s["phone"])
         if not gw.configured:
-            self.phone_status.update(ok=None, error="", device="", lastSeenAgo=None, checkedAt=time.time())
+            self.phone_status.update(ok=None, error="", device="", lastSeenAgo=None, waking=False, checkedAt=time.time())
             return
         try:
             devs = gw.devices()
         except GatewayError as e:
             if str(e) != self.phone_status.get("error"):
                 log.warning("phone: %s", e)
-            self.phone_status.update(ok=False, error=str(e), checkedAt=time.time())
+            self.phone_status.update(ok=False, error=str(e), waking=False, checkedAt=time.time())
             self._health("phone", False, str(e))
             return
         if not devs:
-            self.phone_status.update(ok=False, error="هیچ گوشی‌ای به این حساب وصل نیست.", device="", lastSeenAgo=None)
+            self.phone_status.update(ok=False, error="هیچ گوشی‌ای به این حساب وصل نیست.", device="", lastSeenAgo=None,
+                                     waking=False)
             self._health("phone", False, "هیچ گوشی‌ای به حساب اپ وصل نیست")
             return
         d = min(devs, key=lambda x: x["lastSeenAgo"] if x["lastSeenAgo"] is not None else 10 ** 9)
         ago = d["lastSeenAgo"]
-        ok = ago is not None and ago <= 60
-        self.phone_status.update(ok=ok, device=d["name"], lastSeenAgo=ago, checkedAt=time.time(),
-                                 error="" if ok else "گوشی مدتیه به اینترنت وصل نشده.")
-        self._health("phone", ok, "آخرین ارتباط %s دقیقه پیش" % util.to_fa(ago) if ago is not None else "")
+        ok = ago is not None and ago <= PHONE_OK_MIN
+        # خبری از گوشی نیست → خودمون صداش می‌زنیم (دکمهٔ «بررسی دوباره» زودتر و با فاصلهٔ کمتر)
+        if ago is None or ago >= (2 if urgent else WAKE_AFTER_MIN):
+            if time.time() - self.last_wake >= (20 if urgent else WAKE_GAP):
+                self.wake_phone(gw)
+        waking = not ok and time.time() - self.last_wake < WAKE_WAIT
+        self.phone_status.update(ok=ok, device=d["name"], lastSeenAgo=ago, seenAt=d.get("seenAt"), waking=waking,
+                                 checkedAt=time.time(), error="" if ok else "گوشی جواب نمی‌ده.")
+        if ok or not waking:  # تا وقتی صداش زدیم و منتظریم، «قطع شد» گزارش نکن
+            self._health("phone", ok, "آخرین ارتباط %s دقیقه پیش" % util.to_fa(ago) if ago is not None else "")
 
     # ───── تلگرام: قطع و وصل، گزارش‌ها، پشتیبان ─────
     def _telegram(self):
@@ -397,13 +441,16 @@ class Engine:
 
     def status_view(self):
         s = self.db.settings()
-        p, ph = self.panel_status, self.phone_status
+        p = self.panel_status
         ago = lambda t: int((time.time() - t) // 60) if t else None
+        panel = self.panel(s["panel"])
+        cache = getattr(panel, "clients_cache", None)
+        data_age = cache.age() if cache else None  # لیستی که صفحه‌ها نشون می‌دن چند دقیقه‌ست
         return {
-            "panel": {"ok": p["ok"], "configured": self.panel(s["panel"]).configured, "type": "3X-UI", "version": p["version"],
-                      "checkedAgo": ago(p["checkedAt"]), "error": p["error"]},
-            "phone": {"ok": ph["ok"], "configured": self.gateway(s["phone"]).configured, "device": ph["device"],
-                      "lastSeenAgo": ph["lastSeenAgo"], "error": ph["error"]},
+            "panel": {"ok": p["ok"], "configured": panel.configured, "type": "3X-UI", "version": p["version"],
+                      "checkedAgo": ago(p["checkedAt"]), "error": p["error"],
+                      "dataAgo": None if data_age is None else int(data_age // 60)},
+            "phone": self.phone_view(s),
             "smsToday": self.db.sent_today(), "dailyLimit": int(s["sending"].get("dailyLimit") or 50),
             "queued": self.db.one("SELECT COUNT(*) AS n FROM messages WHERE status = 'queued'")["n"],
             "queueReason": self.queue_reason,

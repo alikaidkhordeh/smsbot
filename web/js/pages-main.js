@@ -16,62 +16,66 @@ function nearMeta(c, st) {
 }
 
 App.pages.dashboard = async view => {
-  const [s, rules, history] = await Promise.all([api.status(), api.rules(), api.history()]);
-  // پنل هنوز وصل نشده (نصب تازه) → داشبورد بدون لیست کانفیگ‌ها و یه راهنما
-  const clients = s.panel.configured === false ? [] : await api.clients().catch(err => { s.panel.ok = false; s.panel.error = err.message; return []; });
-  const rows = clients.map(c => ({ c, st: clientState(c, rules) }));
-  const near = rows.filter(r => r.st.near);
-  const active = rows.filter(r => !r.st.ended).length;
-  const noPhone = clients.filter(c => !c.phone).length;
-  const ago = m => (m == null ? '' : m < 1 ? 'همین الان' : `${fa(m)} دقیقه پیش`);
+  const [s, rules, history] = await Promise.all([api.status(), api.rules(), api.history(4)]);
+  // پنل هنوز وصل نشده (نصب تازه) → داشبورد بدون عدد کانفیگ‌ها و یه راهنما
+  const sum = s.panel.configured === false ? null
+    : await api.summary().catch(err => { s.panel.ok = false; s.panel.error = err.message; return null; });
+  const urgent = (sum ? sum.urgent : []).map(c => ({ c, st: clientState(c, rules) }));
+  const num = key => (sum ? fa(sum[key]) : '—');
+  const ago = agoText;
   const pill = (dot, label) => `<span class="pill ${dot === 'danger' ? 'danger' : dot}"><span class="dot ${dot}"></span>${label}</span>`;
+  const stat = (href, ico, label, value, sub, color = '') => `<a class="card stat" href="${href}">
+    <span class="label">${icon(ico, 'i-sm')}${label}</span><span class="value" ${color ? `style="color:${color}"` : ''}>${value}</span><span class="sub">${sub}</span></a>`;
   const panelSub = s.panel.configured === false ? 'هنوز وصل نشده؛ از <a href="#/settings">تنظیمات</a> آدرس و رمز پنل رو بده'
     : s.panel.ok === false ? `<span style="color:var(--danger)">${esc(s.panel.error)}</span>`
     : `${s.panel.version ? `نسخهٔ <span class="ltr">${esc(s.panel.version)}</span> · ` : ''}${s.panel.checkedAgo != null ? 'آخرین بررسی ' + ago(s.panel.checkedAgo) : 'در حال بررسی…'}`;
-  const phoneSub = !s.phone.configured ? 'هنوز وصل نشده؛ از <a href="#/settings">تنظیمات</a> وصلش کن'
-    : s.phone.ok === false ? `<span style="color:var(--danger)">${esc(s.phone.error)}</span>`
-    : `${s.phone.device ? esc(s.phone.device) + ' · ' : ''}${s.phone.lastSeenAgo != null ? 'آخرین ارتباط ' + ago(s.phone.lastSeenAgo) : 'در حال بررسی…'}`;
+  const ph = s.phone;
+  const phoneSub = !ph.configured ? 'هنوز وصل نشده؛ از <a href="#/settings">تنظیمات</a> وصلش کن'
+    : [ph.device && `<bdi>${esc(ph.device)}</bdi>`, ph.lastSeenAgo != null ? 'آخرین ارتباط ' + ago(ph.lastSeenAgo) : ph.error ? '' : 'در حال بررسی…'].filter(Boolean).join('<br>');
+  const phoneNote = !ph.configured || ph.ok === true ? '' : ph.waking ? 'دارم گوشی رو صدا می‌زنم…'
+    : ph.ok === false ? `<span style="color:var(--danger)">${esc(ph.error)}</span>` : '';
 
   view.innerHTML = `<div class="stack">
-    <div class="grid grid-2">
-      <div class="card"><div class="card-head" style="margin:0">
+    <div class="card status-card">
+      <div class="status-row">
         <span class="ico">${icon('server')}</span>
-        <div><h2>پنل ${esc(s.panel.type)}</h2><p>${panelSub}</p></div>
-        <span class="spacer"></span>${s.panel.configured === false ? pill('warn', 'تنظیم نشده') : pill(statusDot(s.panel), s.panel.ok === true ? 'وصله' : s.panel.ok === false ? 'قطعه' : 'بررسی')}
-      </div></div>
-      <div class="card"><div class="card-head" style="margin:0">
+        <div class="txt"><b>پنل ${esc(s.panel.type)}</b><small>${panelSub}</small></div>
+        ${s.panel.configured === false ? pill('warn', 'تنظیم نشده') : pill(statusDot(s.panel), s.panel.ok === true ? 'وصله' : s.panel.ok === false ? 'قطعه' : 'بررسی')}
+      </div>
+      <div class="status-row">
         <span class="ico">${icon('mobile')}</span>
-        <div><h2>گوشی (خط شخصی)</h2><p>${phoneSub}</p></div>
-        <span class="spacer"></span>${pill(s.phone.configured ? statusDot(s.phone) : 'warn', phoneLabel(s.phone))}
-      </div></div>
+        <div class="txt"><b>گوشی (خط شخصی)</b><small>${phoneSub}</small><small id="phNote">${phoneNote}</small>
+          ${ph.configured ? `<button class="btn btn-sm status-check" id="phCheck">${icon('refresh', 'i-sm')}بررسی دوباره</button>` : ''}</div>
+        ${pill(s.phone.configured ? statusDot(s.phone) : 'warn', phoneLabel(s.phone))}
+      </div>
     </div>
 
+    ${sum && s.panel.ok === false && s.panel.dataAgo != null ? `<div class="banner warn">${icon('alert')}<p>پنل الان جواب نمی‌ده؛ عددها مال ${ago(s.panel.dataAgo)}.</p></div>` : ''}
+
     <div class="grid grid-4">
-      <div class="card stat"><span class="label">${icon('users', 'i-sm')}کانفیگ‌ها</span><span class="value">${fa(clients.length)}</span><span class="sub">${fa(active)} اشتراک فعال</span></div>
-      <div class="card stat"><span class="label">${icon('alert', 'i-sm')}نزدیک اتمام</span><span class="value" style="color:var(--warn)">${fa(near.length)}</span><span class="sub">هشدار خودکار ${rules.enabled ? 'روشنه' : 'خاموشه'}</span></div>
-      <div class="card stat"><span class="label">${icon('send', 'i-sm')}پیامک امروز</span><span class="value">${fa(s.smsToday)}</span><span class="sub">از سقف ${fa(s.dailyLimit)} پیامک${s.queued ? ` · ${fa(s.queued)} در صف` : ''}</span></div>
-      <div class="card stat"><span class="label">${icon('phone', 'i-sm')}بدون شماره</span><span class="value">${fa(noPhone)}</span><span class="sub"><a href="#/clients?f=nophone">ثبت شماره‌ها</a></span></div>
+      ${stat('#/clients', 'users', 'کانفیگ‌ها', num('total'), `${num('active')} اشتراک فعال`)}
+      ${stat('#/clients?f=near', 'alert', 'نزدیک اتمام', num('near'), `هشدار خودکار ${rules.enabled ? 'روشنه' : 'خاموشه'}`, 'var(--warn)')}
+      ${stat('#/history', 'send', 'پیامک امروز', fa(s.smsToday), `از ${fa(s.dailyLimit)}${s.queued ? ` · ${fa(s.queued)} در صف` : ''}`)}
+      ${stat('#/clients?f=nophone', 'phone', 'بدون شماره', num('noPhone'), 'هشدار نمی‌گیرن؛ ثبت کن')}
     </div>
 
     ${s.queued && s.queueReason ? `<div class="banner" style="background:var(--warn-soft)">${icon('clock')}<p>${fa(s.queued)} پیامک تو صفه: ${esc(s.queueReason)}</p><a class="btn btn-sm" href="#/history">تاریخچه</a></div>` : ''}
 
     ${s.panel.configured === false || !s.phone.configured ? `<div class="banner">${icon('settings')}<p>برای شروع، از تنظیمات ${s.panel.configured === false ? 'پنل' : ''}${s.panel.configured === false && !s.phone.configured ? ' و ' : ''}${!s.phone.configured ? 'گوشی' : ''} رو وصل کن.</p><a class="btn btn-sm btn-primary" href="#/settings">تنظیمات</a></div>` : ''}
 
-    ${noPhone ? `<div class="banner">${icon('phone')}<p>${fa(noPhone)} کانفیگ هنوز شماره ندارن و پیامک هشدار براشون نمی‌ره.</p><a class="btn btn-sm btn-primary" href="#/clients?f=nophone">ثبت شماره</a></div>` : ''}
-
     <div class="card">
-      <div class="card-head"><div><h2>نزدیک اتمام</h2><p>کسایی که الان به حد هشدار رسیدن</p></div><span class="spacer"></span><a class="btn btn-sm" href="#/clients?f=near">همه</a></div>
-      <div class="list">${near.length ? near.map(({ c, st }) => `
+      <div class="card-head"><div><h2>فوری‌ترین‌ها</h2><p>نزدیک‌ترین‌ها به تموم شدن</p></div><span class="spacer"></span>${sum && sum.near > urgent.length ? `<a class="btn btn-sm" href="#/clients?f=near">هر ${fa(sum.near)} تا</a>` : ''}</div>
+      <div class="list">${urgent.length ? urgent.map(({ c, st }) => `
         <div class="list-item">
           <span class="avatar">${esc(initial(c))}</span>
           <div class="main-col">
             <div class="title">${esc(c.account)}${c.name ? ` <span class="muted small">· ${esc(c.name)}</span>` : ''}</div>
             <div class="meta">${nearMeta(c, st)}${c.phone ? phoneHtml(c.phone) : '<span style="color:var(--warn)">بدون شماره</span>'}</div>
           </div>
-          ${c.alerted ? `<span class="pill ok">${icon('check')}پیامک رفته</span>`
+          ${c.alerted ? `<span class="pill ok">${icon('check')}هشدار ثبت شده</span>`
             : c.phone ? `<button class="btn btn-sm" data-send="${c.id}">${icon('send', 'i-sm')}ارسال</button>`
             : `<button class="btn btn-sm" data-edit="${c.id}">${icon('plus', 'i-sm')}شماره</button>`}
-        </div>`).join('') : '<div class="empty">فعلاً کسی نزدیک اتمام نیست.</div>'}
+        </div>`).join('') : `<div class="empty">${sum ? 'فعلاً کسی نزدیک اتمام نیست.' : 'اطلاعات کانفیگ‌ها در دسترس نیست.'}</div>`}
       </div>
     </div>
 
@@ -89,8 +93,19 @@ App.pages.dashboard = async view => {
     </div>
   </div>`;
 
-  bindClientButtons(view, clients);
+  bindClientButtons(view, urgent.map(r => r.c));
+
+  const again = () => { if (App.current === 'dashboard') App.go({ keepModal: true }); };
+  const check = $('#phCheck', view);
+  if (check) check.onclick = async () => { await runPhoneCheck(check, $('#phNote', view)); again(); };
+  // داشبورد رو باز کردی و گوشی قطعه → خودش همون لحظه صداش می‌زنه (حداکثر هر ۵ دقیقه، بی‌سروصدا)
+  if (ph.configured && ph.ok === false && Date.now() - lastAutoCheck > 300000) {
+    lastAutoCheck = Date.now();
+    $('#phNote', view).textContent = 'دارم گوشی رو صدا می‌زنم…';
+    checkPhone().then(() => { renderTopStatus(); again(); }).catch(() => {});
+  }
 };
+let lastAutoCheck = 0;
 
 async function openSendOne(c) {
   const templates = await api.templates();

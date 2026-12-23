@@ -90,6 +90,7 @@ const segVal = (root, name) => $(`.seg[data-name="${name}"]`, root)?.dataset.val
 function openModal(html) {
   $('#overlay').hidden = false;
   const m = $('#modal');
+  delete m.dataset.cfg; // پنجرهٔ کدوم کانفیگه (openConfig پرش می‌کنه)
   m.innerHTML = html;
   m.hidden = false;
   document.body.style.overflow = 'hidden';
@@ -129,7 +130,8 @@ async function busy(btn, fn) {
   const html = btn?.innerHTML;
   if (btn) {
     btn.disabled = true;
-    btn.innerHTML = icon('refresh', 'spin') + '<span>صبر کن…</span>';
+    // دکمهٔ فقط‌آیکون جا برای متن نداره
+    btn.innerHTML = icon('refresh', 'spin') + (btn.classList.contains('icon-btn') ? '' : '<span>صبر کن…</span>');
   }
   try {
     return await fn();
@@ -250,13 +252,77 @@ function openMore() {
   $$('a', s).forEach(a => a.addEventListener('click', closeModal));
 }
 
+// جای خالی تا رسیدن اطلاعات؛ اگه طول کشید، بگه منتظر چیه (نه اینکه صفحه بی‌حرکت بمونه)
+function skeleton() {
+  const el = document.createElement('div');
+  el.className = 'stack skeleton';
+  el.innerHTML = `<div class="sk" style="height:44px"></div><div class="sk" style="height:96px"></div>
+    <div class="sk" style="height:96px"></div><div class="sk" style="height:96px"></div>
+    <p class="small muted sk-note">در حال گرفتن اطلاعات…</p>`;
+  setTimeout(() => { $('.sk-note', el).textContent = 'پنل کمی کند جواب می‌ده؛ هنوز منتظرم…'; }, 5000);
+  return el;
+}
+
 // وضعیت پنل و گوشی: ok=true وصل، false قطع، null هنوز بررسی نشده / تنظیم نشده
 function statusDot(x) {
-  return x.ok === true ? 'ok' : x.ok === false ? 'danger' : 'warn';
+  return x.ok === true ? 'ok' : x.ok === false && !x.waking ? 'danger' : 'warn';
 }
 function phoneLabel(ph) {
   if (!ph.configured) return 'تنظیم نشده';
-  return ph.ok === true ? 'وصله' : ph.ok === false ? 'قطعه' : 'در حال بررسی';
+  return ph.ok === true ? 'وصله' : ph.waking || ph.ok == null ? 'بررسی…' : 'قطعه';
+}
+// چند دقیقه پیش → «همین الان»، «۵ دقیقه پیش»، «۱۵ ساعت پیش»، «۲ روز پیش»
+function agoText(m) {
+  if (m == null) return '';
+  if (m < 1) return 'همین الان';
+  if (m < 60) return `${fa(m)} دقیقه پیش`;
+  return m < 1440 ? `${fa(Math.round(m / 60))} ساعت پیش` : `${fa(Math.round(m / 1440))} روز پیش`;
+}
+
+// دکمهٔ «بررسی دوباره»: از سرور اپ می‌پرسه، گوشی رو صدا می‌زنه و تا حدود یک و نیم دقیقه منتظر جوابش می‌مونه.
+// هر جای برنامه بزنی همین یک انتظار اجرا می‌شه.
+let phoneCheck = null;
+function checkPhone(onProgress) {
+  if (!phoneCheck) phoneCheck = (async () => {
+    let ph = await api.wakePhone();
+    for (let i = 0; i < 16 && ph.configured && !ph.answered; i++) {
+      onProgress?.(i);
+      await new Promise(r => setTimeout(r, 6000));
+      ph = await api.phoneState();
+    }
+    return ph;
+  })().finally(() => { phoneCheck = null; });
+  return phoneCheck;
+}
+
+// وقتی گوشی جواب نداد: علتش تقریباً همیشه خوابوندن اپ توسط خود گوشیه
+function phoneHelp(ph) {
+  openModal(`${modalHead('گوشی جواب نداد')}
+    <div class="stack small">
+      <p>صداش زدم ولی خبری ازش نیومد${ph.lastSeenAgo != null ? ` (آخرین ارتباط: ${agoText(ph.lastSeenAgo)})` : ''}. پیامک‌های خودکار تو صف می‌مونن و تا گوشی وصل بشه فرستاده می‌شن.</p>
+      <p><b>این‌ها رو یک بار روی گوشی تنظیم کن (سامسونگ):</b></p>
+      <ol class="stack" style="padding-inline-start:20px;gap:8px">
+        <li>اینترنت گوشی روشن باشه و اپ <b class="ltr">SMS Gateway</b> رو یک بار باز کن؛ سرویسش باید روشن باشه.</li>
+        <li>تنظیمات ← برنامه‌ها ← SMS Gateway ← باتری ← <b>نامحدود (Unrestricted)</b>.</li>
+        <li>تنظیمات ← مراقبت از دستگاه ← باتری ← محدودیت مصرف در پس‌زمینه ← <b>برنامه‌هایی که هرگز نمی‌خوابند</b> ← SMS Gateway رو اضافه کن.</li>
+        <li>تو خود اپ: <span class="ltr">Settings ← Ping</span> ← عدد <b>۳۰۰</b> (ثانیه).</li>
+        <li>اگه فیلترشکن داری، مطمئن شو اپ با فیلترشکن روشن (یا خاموش) به اینترنت می‌رسه.</li>
+      </ol>
+    </div>
+    <div class="modal-foot"><button class="btn" data-action="close">فهمیدم</button></div>`);
+}
+
+// رفتار مشترک دکمه‌های «بررسی دوباره» (داشبورد و تنظیمات)
+async function runPhoneCheck(btn, note) {
+  const ph = await busy(btn, () => checkPhone(i => {
+    if (note) note.textContent = i < 4 ? 'دارم گوشی رو صدا می‌زنم…' : 'منتظر جواب گوشی‌ام (تا حدود یک و نیم دقیقه)…';
+  }));
+  renderTopStatus();
+  if (ph.answered && ph.ok) toast('گوشی جواب داد و وصله');
+  else if (!ph.configured) toast('اول اتصال گوشی رو تو تنظیمات وصل کن', 'alert');
+  else if ($('#modal').hidden) phoneHelp(ph);
+  else toast('گوشی جواب نداد', 'alert'); // پنجرهٔ بازِ کاربر رو نمی‌بندیم
+  return ph;
 }
 async function renderTopStatus() {
   try {
@@ -302,24 +368,45 @@ function renderLogin(info = {}) {
 const App = {
   pages: {},
   lines: ['', ''],
+  linesReady: null,
+  current: '', // صفحه‌ای که الان رو صفحه‌ست
+  turn: 0,     // شمارهٔ آخرین رفتن به صفحه
 
-  async go() {
+  // هر صفحه تو یه جعبهٔ جدا ساخته می‌شه و فقط اگه هنوز همون‌جا باشی نمایش داده می‌شه؛ قبلاً جواب دیر یه
+  // صفحه، صفحهٔ بعدی رو خراب می‌کرد. رفتن به صفحهٔ دیگه: فوراً جای خالی با «در حال گرفتن». تازه‌کردن همین
+  // صفحه (بعد از ذخیره): محتوای قبلی و جای اسکرول و جستجو می‌مونه.
+  async go({ fresh = false, keepModal = false } = {}) {
     const id = location.hash.replace(/^#\/?/, '').split('?')[0] || 'dashboard';
     const page = PAGES.find(p => p.id === id) || PAGES[0];
-    closeModal();
+    const turn = ++App.turn;
+    const refresh = !fresh && App.current === page.id;
+    if (!keepModal) closeModal();
     $('#pageTitle').textContent = page.title;
     $('#pageSub').textContent = page.sub;
     document.title = page.title + ' · پنل پیامک';
     highlightNav(page.id);
     const view = $('#view');
+    if (!refresh) {
+      App.current = '';
+      view.replaceChildren(skeleton());
+      window.scrollTo(0, 0);
+    }
+    const box = document.createElement('div');
+    let failed = false;
     try {
-      await App.pages[page.id](view);
+      await App.linesReady;
+      await App.pages[page.id](box, { refresh });
     } catch (e) {
       console.error(e);
-      view.innerHTML = `<div class="empty card">${icon('alert', 'i-lg')}<p class="mt-s">${esc(e.message)}</p>
+      failed = true;
+      box.innerHTML = `<div class="empty card">${icon('alert', 'i-lg')}<p class="mt-s">${esc(e.message)}</p>
         <button class="btn btn-sm mt" data-action="retry">${icon('refresh', 'i-sm')}دوباره امتحان کن</button></div>`;
     }
-    window.scrollTo(0, 0);
+    if (turn !== App.turn) return; // تا آماده بشه رفتی یه صفحهٔ دیگه
+    const y = window.scrollY;
+    view.replaceChildren(box);
+    App.current = failed ? '' : page.id;
+    window.scrollTo(0, refresh ? y : 0);
   },
 
   async start() {
@@ -327,12 +414,19 @@ const App = {
     Theme.apply(Theme.saved());
     bindGlobalEvents();
     Install.init();
-    const me = await api.me().catch(() => ({ loggedIn: false }));
+    let me;
+    try {
+      me = await api.me();
+    } catch (e) { // قطعی اینترنت نباید شکل «از حساب بیرون افتادی» داشته باشه
+      $('#view').innerHTML = `<div class="empty card">${icon('alert', 'i-lg')}<p class="mt-s">${esc(e.message)}</p>
+        <button class="btn btn-sm mt" data-action="reload">${icon('refresh', 'i-sm')}دوباره امتحان کن</button></div>`;
+      return;
+    }
     if (!me.loggedIn) await renderLogin(me);
-    await App.loadLines();
+    App.linesReady = App.loadLines(); // منتظرش نمی‌مونیم تا صفحه زودتر شروع به ساخته‌شدن کنه
     renderTopStatus();
-    setInterval(renderTopStatus, 60_000);
-    addEventListener('hashchange', App.go);
+    setInterval(() => { if (!document.hidden) renderTopStatus(); }, 60_000);
+    addEventListener('hashchange', () => App.go());
     App.go();
   },
 
@@ -347,7 +441,7 @@ const App = {
   onUnauthorized() {
     if (!$('#login').hidden) return;
     closeModal();
-    renderLogin().then(() => App.go());
+    renderLogin().then(() => App.go({ fresh: true }));
   },
 };
 
@@ -358,11 +452,26 @@ function bindGlobalEvents() {
     if (action === 'theme') return Theme.toggle();
     if (action === 'close') return closeModal();
     if (action === 'more') return openMore();
-    if (action === 'retry') return App.go();
+    if (action === 'retry') return App.go({ fresh: true });
+    if (action === 'reload') return location.reload();
     if (action === 'install') return Install.run();
     if (action === 'logout') {
       closeModal();
-      return api.logout().catch(() => {}).then(() => renderLogin()).then(() => App.go());
+      return api.logout().catch(() => {}).then(() => renderLogin()).then(() => App.go({ fresh: true }));
+    }
+
+    // زدن روی منوی همون صفحه‌ای که توشی: از نو و از بالا (قبلاً هیچ اتفاقی نمی‌افتاد)
+    const nav = t.closest('#sideNav a, #bottomNav a');
+    if (nav && nav.getAttribute('href') === (location.hash.split('?')[0] || '#/dashboard')) {
+      e.preventDefault();
+      return App.go({ fresh: true });
+    }
+
+    const quick = t.closest('[data-fill]');
+    if (quick) {
+      const input = document.getElementById(quick.parentElement.dataset.target);
+      input.value = fa(quick.dataset.fill);
+      return;
     }
 
     const copyBtn = t.closest('[data-copy]');

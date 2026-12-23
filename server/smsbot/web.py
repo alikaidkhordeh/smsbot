@@ -1,5 +1,6 @@
 """سرور وب برنامه: نمایش صفحه‌ها، API برای صفحه‌ها، ورود با رمز."""
 import collections
+import gzip
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ import secrets
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -17,6 +19,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import backup, reports, util
+from .engine import conditions, threshold_gb
 from .gateway import GatewayError
 from .panel import Panel, PanelError, normalize, resolve_url
 from .telegram import Telegram, TelegramError
@@ -92,8 +95,29 @@ def version():
     return util.app_version()
 
 
+def _asset_version():
+    """نسخهٔ پشت آدرس فایل‌های صفحه: با هر تغییر تو JS/CSS عوض می‌شه، پس مرورگر می‌تونه یک سال نگهشون داره."""
+    h = hashlib.sha1()
+    names = [os.path.join(WEB_DIR, "app.css")]
+    for sub in ("js", "vendor"):
+        folder = os.path.join(WEB_DIR, sub)
+        names += [os.path.join(folder, n) for n in sorted(os.listdir(folder))]
+    for name in names:
+        with open(name, "rb") as f:
+            h.update(f.read())
+    return "%s-%s" % (version(), h.hexdigest()[:8])
+
+
+ASSET_VERSION = _asset_version()
+COMPRESSIBLE = ("text/", "application/json", "application/javascript", "application/manifest+json")
+_static_cache = {}  # مسیر → (زمان تغییر، محتوا، محتوای فشرده)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "smsbot"
+    # اتصال باز می‌مونه؛ قبلاً هر فایل و هر درخواست یه اتصال (و یه بار TLS) جدا می‌خواست
+    protocol_version = "HTTP/1.1"
+    timeout = 75  # اتصال بیکار بعد از این بسته می‌شه
     app = None  # در main مقدار می‌گیره
     failed_logins = {}
 
@@ -118,35 +142,62 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
 
-    def _json(self, status, obj, extra=None):
-        body = util.dumps(obj).encode()
-        self._headers(status, "application/json; charset=utf-8", len(body), {"Cache-Control": "no-store", **(extra or {})})
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "")
+
+    def _send(self, status, ctype, body, extra=None, packed=None):
+        """پاسخ با فشرده‌سازی (لیست هزار کانفیگ حدود ده برابر کوچک‌تر می‌شه)."""
+        extra = dict(extra or {})
+        if len(body) > 1024 and ctype.startswith(COMPRESSIBLE):
+            extra["Vary"] = "Accept-Encoding"
+            if self._accepts_gzip():
+                body = packed or gzip.compress(body, 5)
+                extra["Content-Encoding"] = "gzip"
+        self._headers(status, ctype, len(body), extra)
         self.wfile.write(body)
 
-    def _static(self, path):
+    def _json(self, status, obj, extra=None):
+        self._send(status, "application/json; charset=utf-8", util.dumps(obj).encode(),
+                   {"Cache-Control": "no-store", **(extra or {})})
+
+    def _reject(self, status, error):
+        """خطا قبل از خوندن بدنهٔ درخواست: اتصال بسته می‌شه که بدنهٔ نخونده، درخواست بعدی حساب نشه."""
+        self._json(status, {"ok": False, "error": error}, {"Connection": "close"})
+
+    def _static(self, path, query=""):
         rel = "index.html" if path in ("", "/") else urllib.parse.unquote(path.lstrip("/"))
         full = os.path.realpath(os.path.join(WEB_DIR, rel))
         if not full.startswith(os.path.realpath(WEB_DIR) + os.sep) or not os.path.isfile(full):
             full = os.path.join(WEB_DIR, "index.html") if "." not in rel.rsplit("/", 1)[-1] else None
         if not full:
             return self._json(404, {"ok": False, "error": "پیدا نشد"})
-        with open(full, "rb") as f:
-            data = f.read()
-        if full.endswith("index.html"):
-            # نسخه پشت آدرس فایل‌ها: بعد از آپدیت، مرورگر (و کلادفلر) فایل‌های قدیمی رو نشون نده
-            v = ("?v=" + version()).encode()
-            data = data.replace(b'.js"></script>', b'.js' + v + b'"></script>').replace(b'href="app.css"', b'href="app.css' + v + b'"')
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
+        mtime = os.path.getmtime(full)
+        hit = _static_cache.get(full)
+        if not hit or hit[0] != mtime:
+            with open(full, "rb") as f:
+                data = f.read()
+            if full.endswith("index.html"):
+                # نسخه پشت آدرس فایل‌ها: بعد از آپدیت، مرورگر (و کلادفلر) فایل‌های قدیمی رو نشون نده
+                v = ("?v=" + ASSET_VERSION).encode()
+                data = data.replace(b'.js"></script>', b'.js' + v + b'"></script>').replace(b'href="app.css"', b'href="app.css' + v + b'"')
+            packed = gzip.compress(data, 6) if len(data) > 1024 and ctype.startswith(COMPRESSIBLE) else None
+            hit = _static_cache[full] = (mtime, data, packed)
         if ctype.startswith("text/") or ctype.endswith(("javascript", "json")):
             ctype += "; charset=utf-8"
-        # صفحه و سرویس‌ورکر همیشه تازه؛ بقیه ۵ دقیقه (کلادفلر هم همین رو رعایت می‌کنه)
-        cache = "no-cache" if full.endswith((".html", "sw.js", ".webmanifest")) else "public, max-age=300"
-        self._headers(200, ctype, len(data), {
+        if full.endswith((".html", "sw.js", ".webmanifest")):
+            cache = "no-cache"  # صفحه و سرویس‌ورکر همیشه تازه
+        elif query.startswith("v="):
+            cache = "public, max-age=31536000, immutable"  # آدرسش با هر تغییر عوض می‌شه
+        elif os.sep + "fonts" + os.sep in full or os.sep + "icons" + os.sep in full:
+            cache = "public, max-age=2592000"
+        else:
+            cache = "public, max-age=300"
+        self._send(200, ctype, hit[1], {
             "Cache-Control": cache,
             "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
                                        "script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
-        })
-        self.wfile.write(data)
+        }, packed=hit[2])
 
     # ───── نشست ─────
     def _session(self):
@@ -176,27 +227,28 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         if not url.path.startswith("/api/"):
             if method != "GET":
-                return self._json(405, {"ok": False, "error": "روش نامعتبر"})
-            return self._static(url.path)
+                return self._reject(405, "روش نامعتبر")
+            return self._static(url.path, url.query)
+        reject = self._reject if method == "POST" else (lambda status, error: self._json(status, {"ok": False, "error": error}))
         route = self.app.routes.get((method, url.path))
         if not route:
-            return self._json(404, {"ok": False, "error": "مسیر API پیدا نشد"})
+            return reject(404, "مسیر API پیدا نشد")
         fn, public = route
         if method == "POST" and self.headers.get("X-Requested-With") != "XMLHttpRequest":
-            return self._json(403, {"ok": False, "error": "درخواست نامعتبر"})
+            return reject(403, "درخواست نامعتبر")
         if not public and not self._authed():
-            return self._json(401, {"ok": False, "error": "اول وارد شو"})
+            return reject(401, "اول وارد شو")
         body = {}
         self.raw_body = b""
         if method == "POST" and url.path in RAW_ROUTES:
             n = int(self.headers.get("Content-Length") or 0)
             if n > MAX_RAW:
-                return self._json(413, {"ok": False, "error": "فایل خیلی بزرگه"})
+                return reject(413, "فایل خیلی بزرگه")
             self.raw_body = self.rfile.read(n) if n else b""
         elif method == "POST":
             n = int(self.headers.get("Content-Length") or 0)
             if n > MAX_BODY:
-                return self._json(413, {"ok": False, "error": "حجم درخواست زیاده"})
+                return reject(413, "حجم درخواست زیاده")
             try:
                 body = json.loads(self.rfile.read(n).decode() or "{}") if n else {}
             except ValueError:
@@ -230,6 +282,16 @@ class DualServer(ThreadingHTTPServer):
     این‌طوری پشت کلادفلر با هر حالت SSL (Flexible که http می‌فرسته یا Full که https) کار می‌کنه."""
     daemon_threads = True
     ssl_ctx = None
+    # پیش‌فرض پایتون ۵ است: وقتی چند اتصال با هم می‌رسید، بقیه دور ریخته می‌شدن و مرورگر با فاصله‌های
+    # چندثانیه‌ای دوباره امتحان می‌کرد («دکمه کار نمی‌کنه»)
+    request_queue_size = 128
+
+    def handle_error(self, request, client_address):
+        err = sys.exc_info()[1]
+        if isinstance(err, OSError):  # قطع شدن اتصال، اسکنرهای اینترنت و خطای TLS؛ عادیه
+            log.debug("connection %s: %s", client_address, err)
+            return
+        log.exception("request from %s failed", client_address)
 
     def finish_request(self, request, client_address):
         conn = request
@@ -348,10 +410,23 @@ class App:
         def status(h, b, q):
             return e.status_view()
 
+        @route("GET", "/api/phone/check")
+        def phone_state(h, b, q):
+            return e.check_phone()
+
+        @route("POST", "/api/phone/check")
+        def phone_wake(h, b, q):
+            return e.check_phone(wake=True)
+
         # ───── کانفیگ‌ها ─────
-        def panel_call(fn, *args, **kw):
-            if not e.panel().configured:
+        def need_panel():
+            p = e.panel()
+            if not p.configured:
                 raise ApiError("پنل هنوز وصل نشده؛ از تنظیمات ← «اتصال به پنل» آدرس و نام کاربری و رمز پنل رو وارد کن.", 409)
+            return p
+
+        def panel_call(fn, *args, **kw):
+            need_panel()
             try:
                 out = fn(*args, **kw)
                 e.mark_panel(True)
@@ -360,8 +435,9 @@ class App:
                 e.mark_panel(False, str(err))
                 raise
 
-        def merged_clients():
-            raw = panel_call(e.panel().clients)
+        def merged_clients(fresh_for=30, stale_for=900):
+            # لیست از حافظه (موتور هم مرتب تازه‌اش می‌کنه)؛ شماره‌ها همیشه از دیتابیس خود برنامه‌ان
+            raw = need_panel().clients(fresh_for, stale_for)
             contacts, states = d.contacts(), d.alert_states()
             out = []
             for c in map(normalize, raw):
@@ -373,19 +449,37 @@ class App:
                 out.append(c)
             return out
 
-        def find_client(email):
-            for c in merged_clients():
+        def find_client(email, fresh_for=30):
+            for c in merged_clients(fresh_for, 0):
                 if c["email"] == email:
                     return c
             raise ApiError("این کانفیگ تو پنل پیدا نشد.", 404)
 
         @route("GET", "/api/inbounds")
         def inbounds(h, b, q):
-            return panel_call(e.panel().inbounds)
+            return need_panel().inbounds(300, 3600)
 
         @route("GET", "/api/clients")
         def clients(h, b, q):
-            return merged_clients()
+            return merged_clients(0, 0) if q.get("fresh") else merged_clients()
+
+        @route("GET", "/api/summary")
+        def summary(h, b, q):
+            """داشبورد: فقط عددها و چند مورد فوری‌تر، نه کل لیست (روی اینترنت گوشی خیلی سبک‌تره)."""
+            rules = d.settings()["rules"]
+            rows = merged_clients()
+            thr, days = threshold_gb(rules) or 1, rules["expiry"]["days"] or 1
+            near, ended = [], 0
+            for c in rows:
+                conds, left = conditions(c, rules)
+                if conds["ended"]:
+                    ended += 1
+                elif conds["volume"] or conds["expiry"]:
+                    urgency = min(left / thr if conds["volume"] else 9, c["daysLeft"] / days if conds["expiry"] else 9)
+                    near.append((urgency, -(c["id"] or 0), c))
+            near.sort(key=lambda x: x[:2])
+            return {"total": len(rows), "active": len(rows) - ended, "noPhone": sum(1 for c in rows if not c["phone"]),
+                    "near": len(near), "urgent": [x[2] for x in near[:5]]}
 
         @route("POST", "/api/clients/add")
         def client_add(h, b, q):
@@ -405,7 +499,7 @@ class App:
                        _int(b.get("limitIp"), 0, 0), " ".join(x for x in (name, phone) if x))
             if name or phone:
                 d.save_contact(account, name, phone)
-            return find_client(account)
+            return find_client(account, 0)
 
         @route("POST", "/api/clients/update")
         def client_update(h, b, q):
@@ -433,7 +527,19 @@ class App:
             if account != email:
                 d.rename_contact(email, account)
             d.save_contact(account, name, phone)
-            return True
+            return {"client": {"email": account, "account": account}}
+
+        def saved_state(email):
+            """بعد از تمدید، همونی که الان تو پنل ثبت شده رو برمی‌گردونه تا صفحه نشونش بده."""
+            try:
+                rec = (e.panel().get_client(email) or {}).get("client") or {}
+            except PanelError:
+                rec = {}  # تغییر انجام شده؛ فقط نشد دوباره خونده بشه
+            if not rec:
+                return True
+            return {"client": {"totalGB": (rec.get("totalGB") or 0) / util.GB,
+                               "daysLeft": util.days_left(rec.get("expiryTime") or 0),
+                               "enabled": bool(rec.get("enable", True))}}
 
         @route("POST", "/api/clients/renew")
         def client_renew(h, b, q):
@@ -444,7 +550,7 @@ class App:
             if b.get("reset"):
                 panel_call(e.panel().reset_traffic, email)
             d.clear_alert(email)
-            return True
+            return saved_state(email)
 
         @route("POST", "/api/clients/reset")
         def client_reset(h, b, q):
@@ -609,7 +715,7 @@ class App:
                 raise ApiError("متن و گیرنده‌ها لازمه.")
             line = _int(b.get("line"), 1, 1, 3)
             send_at = _int(b.get("sendAt"), 0, 0)
-            targets = [c for c in merged_clients() if c["email"] in emails and c["phone"]]
+            targets = [c for c in merged_clients(60, 0) if c["email"] in emails and c["phone"]]
             if not targets:
                 raise ApiError("هیچ‌کدوم از گیرنده‌ها شماره ندارن.")
             bid = d.run("INSERT INTO broadcasts (title, text, line, total, created_at, send_after) VALUES (?, ?, ?, ?, ?, ?)",

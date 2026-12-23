@@ -10,6 +10,7 @@ import json
 import secrets
 import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,6 +20,86 @@ from . import util
 
 class PanelError(Exception):
     pass
+
+
+class Cached:
+    """نسخهٔ نگه‌داشته‌شده از یه لیست سنگین پنل (با هزار کانفیگ هر بار گرفتنش چند ثانیه طول می‌کشه).
+
+    - تازه‌تر از fresh_for ثانیه: همون رو می‌ده.
+    - قدیمی‌تر ولی جوون‌تر از stale_for: همون رو فوری می‌ده و پشت‌صحنه تازه‌اش می‌کنه.
+    - وگرنه صبر می‌کنه؛ چند درخواست همزمان فقط یک بار از پنل می‌گیرن (خطا هم بینشون مشترکه، که وقتی
+      پنل قطعه هر کدوم جدا ۲۵ ثانیه منتظر نمونن)."""
+
+    def __init__(self, fetch, notify=None):
+        self.fetch, self.notify = fetch, notify
+        self.value, self.at = None, None  # at: لحظهٔ شروع درخواستی که value ازش اومده
+        self.error, self.error_at = None, 0.0
+        self.changes = 0  # با هر تغییر دستی زیاد می‌شه، که جواب یه درخواست قدیمی‌تر روش ننویسه
+        self.busy = threading.Lock()  # در هر لحظه فقط یه درخواست به پنل
+        self.guard = threading.Lock()
+
+    def age(self):
+        return None if self.at is None else time.monotonic() - self.at
+
+    def get(self, fresh_for=0, stale_for=0):
+        asked = time.monotonic()
+        value, age = self.value, self.age()
+        if value is not None and age is not None:
+            if age <= fresh_for:
+                return value
+            if age <= stale_for:
+                self.refresh_later()
+                return value
+        with self.busy:
+            if self.value is not None and self.at is not None and self.at >= asked - fresh_for:
+                return self.value  # تا منتظر نوبت بودیم، یکی دیگه گرفتش
+            if self.error is not None and self.error_at >= asked:
+                raise self.error
+            return self._load()
+
+    def refresh_later(self):
+        if self.busy.locked() or time.monotonic() - self.error_at < 20:
+            return
+        threading.Thread(target=self._background, name="panel-refresh", daemon=True).start()
+
+    def _background(self):
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            self._load()
+        except PanelError:
+            pass  # نسخهٔ قبلی می‌مونه؛ وضعیت پنل از notify معلوم می‌شه
+        finally:
+            self.busy.release()
+
+    def _load(self):
+        start, changes = time.monotonic(), self.changes
+        try:
+            value = self.fetch()
+        except PanelError as e:
+            self.error, self.error_at = e, time.monotonic()
+            if self.notify:
+                self.notify(False, str(e))
+            raise
+        with self.guard:
+            self.error = None
+            if changes == self.changes:
+                self.value, self.at = value, start
+        if self.notify:
+            self.notify(True, "")
+        return value
+
+    def patch(self, fn):
+        """تغییری که خود برنامه تو پنل داده، همون لحظه تو نسخهٔ حافظه هم بیاد."""
+        with self.guard:
+            self.changes += 1
+            if self.value is not None:
+                self.value = fn(self.value)
+
+    def invalidate(self):
+        with self.guard:
+            self.changes += 1
+            self.at = None
 
 
 class Panel:
@@ -31,8 +112,12 @@ class Panel:
         self.host = (cfg.get("linkHost") or "").strip()
         self.timeout = 25
         self.csrf = ""
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # فقط برای «ورود»؛ خود درخواست‌ها همزمان می‌رن
+        self.session = 0
         self._sub = None
+        self.listener = None  # موتور: وضعیت «وصل/قطع» پنل
+        self.clients_cache = Cached(self._fetch_clients, self._notify)
+        self.inbounds_cache = Cached(self._fetch_inbounds, self._notify)
         ctx = ssl.create_default_context()
         # پنل معمولاً با آدرس داخلی (127.0.0.1) صدا زده می‌شه و گواهی SSL به اسم دامنه‌ست
         ctx.check_hostname = False
@@ -93,24 +178,30 @@ class Panel:
             raise PanelError("ورود به پنل ناموفق بود: " + (r.get("msg") or "نام کاربری یا رمز اشتباهه"))
         self._fetch_csrf()
 
+    def _login_once(self, expired=None):
+        """ورود (فقط حالت رمز). اگه چند درخواست همزمان ببینن نشست تموم شده، فقط یکی‌شون دوباره وارد می‌شه."""
+        with self.lock:
+            if not self.csrf or (expired is not None and self.session == expired):
+                self.csrf = ""
+                self.login()
+                self.session += 1
+            return self.session
+
     def call(self, method, path, body=None):
         """درخواست به API پنل؛ در حالت رمز، اگه نشست تموم شده بود یک بار دوباره وارد می‌شه."""
-        with self.lock:
-            for attempt in (1, 2):
-                try:
-                    if not self.token and not self.csrf and attempt == 1:
-                        self.login()
-                    r = self._raw(method, path, body)
-                    break
-                except _AuthExpired as e:
-                    if self.token and e.code == 403:
-                        raise PanelError("پنل درخواست رو رد کرد (۴۰۳). اگه تو پنل دامنه تنظیم شده، «آدرس عمومی سرور» رو همون دامنه بذار.")
-                    if self.token:
-                        raise PanelError("پنل توکن رو قبول نکرد (کد %s)؛ توکن رو از پنل دوباره بساز." % e.code)
-                    if attempt == 2:
-                        raise PanelError("ورود به پنل انجام نشد؛ نام کاربری و رمز رو چک کن.")
-                    self.csrf = ""
-                    self.login()
+        session = None if self.token else self._login_once()
+        try:
+            r = self._raw(method, path, body)
+        except _AuthExpired as e:
+            if self.token and e.code == 403:
+                raise PanelError("پنل درخواست رو رد کرد (۴۰۳). اگه تو پنل دامنه تنظیم شده، «آدرس عمومی سرور» رو همون دامنه بذار.")
+            if self.token:
+                raise PanelError("پنل توکن رو قبول نکرد (کد %s)؛ توکن رو از پنل دوباره بساز." % e.code)
+            self._login_once(expired=session)
+            try:
+                r = self._raw(method, path, body)
+            except _AuthExpired:
+                raise PanelError("ورود به پنل انجام نشد؛ نام کاربری و رمز رو چک کن.")
         if isinstance(r, dict) and r.get("success") is False:
             raise PanelError(r.get("msg") or "پنل درخواست رو انجام نداد.")
         return r.get("obj") if isinstance(r, dict) else r
@@ -140,13 +231,40 @@ class Panel:
         except PanelError:
             return ""
 
-    def inbounds(self):
+    def _notify(self, ok, error):
+        if self.listener:
+            self.listener(ok, error)
+
+    def _fetch_inbounds(self):
         rows = self.call("GET", "/panel/api/inbounds/options") or []
         return [{"id": r.get("id"), "remark": r.get("remark") or r.get("tag") or "", "protocol": r.get("protocol") or "",
                  "port": r.get("port") or 0} for r in rows]
 
-    def clients(self):
+    def _fetch_clients(self):
         return self.call("GET", "/panel/api/clients/list") or []
+
+    # بدون عدد = همین الان از پنل؛ با fresh_for/stale_for = از حافظه (صفحه‌ها فوری باز می‌شن)
+    def inbounds(self, fresh_for=0, stale_for=0):
+        return self.inbounds_cache.get(fresh_for, stale_for)
+
+    def clients(self, fresh_for=0, stale_for=0):
+        return self.clients_cache.get(fresh_for, stale_for)
+
+    def _patch_cached(self, email, changes=None, reset=False, remove=False):
+        def apply(rows):
+            out = []
+            for c in rows:
+                if c.get("email") == email:
+                    if remove:
+                        continue
+                    c = dict(c, **(changes or {}))
+                    if reset:
+                        c["traffic"] = dict(c.get("traffic") or {}, up=0, down=0)
+                out.append(c)
+            return out
+
+        self.clients_cache.patch(apply)
+        self.clients_cache.refresh_later()  # پشت‌صحنه با خود پنل هم‌خوان بشه
 
     def get_client(self, email):
         return self.call("GET", "/panel/api/clients/get/" + _q(email)) or {}
@@ -182,6 +300,7 @@ class Panel:
         client = {"email": email, "totalGB": int(total_bytes), "expiryTime": int(expiry_ms), "limitIp": int(limit_ip),
                   "enable": True, "tgId": 0, "comment": comment, "subId": secrets.token_hex(8)}
         self.call("POST", "/panel/api/clients/add", {"client": client, "inboundIds": [int(i) for i in inbound_ids]})
+        self.clients_cache.invalidate()  # شناسهٔ کانفیگ جدید رو پنل می‌ده؛ دفعهٔ بعد از خود پنل
 
     def update_client(self, current_email, **changes):
         """update در پنل کل ردیف رو جایگزین می‌کنه، پس اول ردیف کامل رو می‌گیریم و فقط تغییرات رو روش می‌ذاریم.
@@ -203,12 +322,15 @@ class Panel:
         payload = {k: v for k, v in payload.items() if v != "" or k in ("email", "comment", "subId")}
         payload.update(changes)
         self.call("POST", "/panel/api/clients/update/" + _q(email), payload)
+        self._patch_cached(email, changes)
 
     def delete_client(self, email):
         self.call("POST", "/panel/api/clients/del/" + _q(email))
+        self._patch_cached(email, remove=True)
 
     def reset_traffic(self, email):
         self.call("POST", "/panel/api/clients/resetTraffic/" + _q(email))
+        self._patch_cached(email, reset=True)
 
     def create_token(self, base_name="smsbot"):
         names = {t.get("name") for t in (self.call("GET", "/panel/api/setting/apiTokens") or [])}
